@@ -1,0 +1,1009 @@
+From a5aae51ea4d3d67b61f2e5696503a994295ddbf2 Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 3/4] services: add PaDEx EL2 shim and shadow SMC interface
+
+---
+ include/services/shadow_svc.h                 |  86 ++++
+ .../el2_shim/aarch64/el2_shim_exceptions.S    | 390 ++++++++++++++++++
+ services/el2_shim/el2_shim.h                  | 135 ++++++
+ services/el2_shim/el2_shim_svc.c              | 255 ++++++++++++
+ services/std_svc/std_svc_setup.c              | 329 +++++++++++++++
+ 5 files changed, 1195 insertions(+)
+ create mode 100644 include/services/shadow_svc.h
+ create mode 100644 services/el2_shim/aarch64/el2_shim_exceptions.S
+ create mode 100644 services/el2_shim/el2_shim.h
+ create mode 100644 services/el2_shim/el2_shim_svc.c
+
+diff --git a/include/services/shadow_svc.h b/include/services/shadow_svc.h
+new file mode 100644
+index 0000000..abafa3c
+--- /dev/null
++++ b/include/services/shadow_svc.h
+@@ -0,0 +1,58 @@
++#ifndef _SHADOW_SVC_H_
++#define _SHADOW_SVC_H_
++
++
++#define SHADOW_SVC_INIT 0xC8000001
++#define SHADOW_SVC_ALLOC_SEC 0xC8000002
++#define SHADOW_SVC_ALLOC_MMIO 0xC8000003
++#define SHADOW_SVC_ENABLE_IRQ 0xC8000004
++#define SHADOW_SVC_GET_MMIO 0xC8000005
++#define SHADOW_SVC_LOG_MMIO 0xC8000006
++#define SHADOW_SVC_LOG_AS_FULL 0xC8000018
++#define SHADOW_SVC_DISABLE_IRQ 0xC8000007
++#define SHADOW_SVC_DEL_MMIO 0xC8000008
++#define SHADOW_SVC_DEL_SEC 0xC8000009
++#define SHADOW_SVC_EXIT 0xC800000A
++#define SHADOW_SVC_STORE_SIG 0xC800000B
++#define SHADOW_SVC_CHECK_SIG 0xC800000C
++#define SHADOW_SVC_MAP_GPU_CTX 0xC800000D
++#define SHADOW_SVC_UNMAP_GPU_CTX 0xC800000E
++#define SHADOW_SVC_ATOM_SUBMIT_BEGIN 0xC800000F
++#define SHADOW_SVC_ATOM_FINISH 0xC8000010
++#define SHADOW_SVC_ATOM_ABORT 0xC8000011
++#define SHADOW_SVC_ATOM_KILL_BEGIN 0xC8000012
++#define SHADOW_SVC_ATOM_QUERY_READY 0xC8000013
++#define SHADOW_SVC_ATOM_CANCEL_PENDING 0xC8000014
++#define SHADOW_SVC_ATOM_QUERY_STATE 0xC8000015
++#define SHADOW_SVC_SEC_STATS_QUERY 0xC8000016
++#define SHADOW_SVC_SEC_STATS_RESET 0xC8000017
++
++#define SHADOW_SVC_DMA_VALIDATE 0xC8000019
++
++#define SHADOW_SVC_TZASC_BIND_CONTEXT 0xC800001A
++#define SHADOW_SVC_TZASC_UNBIND_CONTEXT 0xC800001B
++#define SHADOW_SVC_MCU_FW_MEASURE 0xC800001C
++#define SHADOW_SVC_MCU_FW_LOCK 0xC800001D
++#define SHADOW_SVC_MCU_FW_VERIFY 0xC800001E
++
++#define SHADOW_SVC_CTX_ALLOC 0xC800001F
++#define SHADOW_SVC_CTX_RELEASE 0xC8000020
++#define SHADOW_SVC_CTX_MEM_ALLOC 0xC8000021
++#define SHADOW_SVC_CTX_MEM_FREE 0xC8000022
++#define SHADOW_SVC_CTX_QUERY 0xC8000023
++#define SHADOW_SVC_CTX_SHADOW_BIND 0xC8000024
++#define SHADOW_SVC_CTX_SHADOW_UNBIND 0xC8000025
++#define SHADOW_SVC_CTX_MEM_ALLOC_TAG 0xC8000026
++#define SHADOW_SVC_CTX_MEM_FREE_TAG 0xC8000027
++
++#define SHADOW_ATOM_SUBMIT_GRANTED 0U
++#define SHADOW_ATOM_SUBMIT_QUEUED  1U
++#define SHADOW_ATOM_SUBMIT_DENIED  2U
++
++#define SHADOW_ATOM_KILL_SOFT_STOP      1U
++#define SHADOW_ATOM_KILL_HARD_STOP      2U
++#define SHADOW_ATOM_KILL_RESET          3U
++#define SHADOW_ATOM_ABORT_SIGNATURE     4U
++#define SHADOW_ATOM_ABORT_SOFT_STOP     5U
++
++#endif
+diff --git a/services/el2_shim/aarch64/el2_shim_exceptions.S b/services/el2_shim/aarch64/el2_shim_exceptions.S
+new file mode 100644
+index 0000000..5a91650
+--- /dev/null
++++ b/services/el2_shim/aarch64/el2_shim_exceptions.S
+@@ -0,0 +1,296 @@
++
++#include <arch.h>
++#include <asm_macros.S>
++
++#include <platform_def.h>
++
++#define EL2_SHIM_STACK_SIZE	128
++
++#define KEY_SCTLR_EL1		0x3020
++#define KEY_TTBR0_EL1		0x3040
++#define KEY_TTBR1_EL1		0x3041
++#define KEY_TCR_EL1		0x3042
++#define KEY_AFSR0_EL1		0x30A2
++#define KEY_AFSR1_EL1		0x30A3
++#define KEY_ESR_EL1		0x30A4
++#define KEY_FAR_EL1		0x30C0
++#define KEY_MAIR_EL1		0x3144
++#define KEY_AMAIR_EL1		0x3146
++#define KEY_CONTEXTIDR_EL1	0x31A1
++
++	.globl el2_shim_stacks
++	.globl el2_shim_exceptions
++
++	.section .bss.el2_shim_stack, "aw", @nobits
++	.align 4
++el2_shim_stacks:
++	.space EL2_SHIM_STACK_SIZE * PLATFORM_CORE_COUNT
++
++	.section .el2_shim_vectors, "ax"
++
++vector_base el2_shim_exceptions, .el2_shim_vectors
++
++vector_entry ShimCurSP0Sync, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSP0Sync
++
++vector_entry ShimCurSP0Irq, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSP0Irq
++
++vector_entry ShimCurSP0Fiq, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSP0Fiq
++
++vector_entry ShimCurSP0SError, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSP0SError
++
++vector_entry ShimCurSPxSync, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSPxSync
++
++vector_entry ShimCurSPxIrq, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSPxIrq
++
++vector_entry ShimCurSPxFiq, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSPxFiq
++
++vector_entry ShimCurSPxSError, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimCurSPxSError
++
++vector_entry ShimLowerA64Sync, .el2_shim_vectors
++	b	shim_lower_a64_sync
++end_vector_entry ShimLowerA64Sync
++
++vector_entry ShimLowerA64Irq, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA64Irq
++
++vector_entry ShimLowerA64Fiq, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA64Fiq
++
++vector_entry ShimLowerA64SError, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA64SError
++
++vector_entry ShimLowerA32Sync, .el2_shim_vectors
++	b	shim_panic
++end_vector_entry ShimLowerA32Sync
++
++vector_entry ShimLowerA32Irq, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA32Irq
++
++vector_entry ShimLowerA32Fiq, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA32Fiq
++
++vector_entry ShimLowerA32SError, .el2_shim_vectors
++	b	.
++end_vector_entry ShimLowerA32SError
++
++	.text
++
++shim_lower_a64_sync:
++	stp	x0, x1, [sp, #-64]!
++	stp	x2, x3, [sp, #16]
++	stp	x4, x5, [sp, #32]
++	stp	x29, x30, [sp, #48]
++
++	mrs	x1, esr_el2
++	lsr	x4, x1, #ESR_EC_SHIFT
++	and	x4, x4, #ESR_EC_MASK
++
++	cmp	x4, #EC_AARCH64_SYS
++	b.eq	handle_sysreg_trap
++
++	cmp	x4, #EC_AARCH64_HVC
++	b.eq	handle_hvc_fwd
++
++	b	shim_unexpected
++
++handle_sysreg_trap:
++	tst	x1, #1
++	b.ne	handle_sysreg_read
++
++
++	ubfx	x4, x1, #5, #5
++
++	adr	x5, .Lrt_table
++	add	x5, x5, x4, lsl #3
++	br	x5
++
++	.align 3
++.Lrt_table:
++	ldr	x3, [sp, #0];		b .Lrt_done
++	ldr	x3, [sp, #8];		b .Lrt_done
++	ldr	x3, [sp, #16];		b .Lrt_done
++	ldr	x3, [sp, #24];		b .Lrt_done
++	ldr	x3, [sp, #32];		b .Lrt_done
++	ldr	x3, [sp, #40];		b .Lrt_done
++	mov	x3, x6;		b .Lrt_done
++	mov	x3, x7;		b .Lrt_done
++	mov	x3, x8;		b .Lrt_done
++	mov	x3, x9;		b .Lrt_done
++	mov	x3, x10;		b .Lrt_done
++	mov	x3, x11;		b .Lrt_done
++	mov	x3, x12;		b .Lrt_done
++	mov	x3, x13;		b .Lrt_done
++	mov	x3, x14;		b .Lrt_done
++	mov	x3, x15;		b .Lrt_done
++	mov	x3, x16;		b .Lrt_done
++	mov	x3, x17;		b .Lrt_done
++	mov	x3, x18;		b .Lrt_done
++	mov	x3, x19;		b .Lrt_done
++	mov	x3, x20;		b .Lrt_done
++	mov	x3, x21;		b .Lrt_done
++	mov	x3, x22;		b .Lrt_done
++	mov	x3, x23;		b .Lrt_done
++	mov	x3, x24;		b .Lrt_done
++	mov	x3, x25;		b .Lrt_done
++	mov	x3, x26;		b .Lrt_done
++	mov	x3, x27;		b .Lrt_done
++	mov	x3, x28;		b .Lrt_done
++	ldr	x3, [sp, #48];		b .Lrt_done
++	ldr	x3, [sp, #56];		b .Lrt_done
++	mov	x3, xzr;		b .Lrt_done
++
++.Lrt_done:
++	ubfx	x4, x1, #20, #2
++	lsl	x4, x4, #12
++	ubfx	x5, x1, #14, #3
++	lsl	x5, x5, #9
++	orr	x4, x4, x5
++	ubfx	x5, x1, #10, #4
++	lsl	x5, x5, #5
++	orr	x4, x4, x5
++	ubfx	x5, x1, #1,  #4
++	lsl	x5, x5, #1
++	orr	x4, x4, x5
++	ubfx	x5, x1, #17, #3
++	orr	x4, x4, x5
++
++	mov	x5, #KEY_TTBR1_EL1
++	cmp	x4, x5
++	b.ne	.Lel2_write
++
++	mrs	x2, elr_el2
++	movz	x0, #0x0001
++	movk	x0, #0xC900, lsl #16
++
++	smc	#0
++
++	cbnz	x0, shim_rejected
++
++	mrs	x1, elr_el2
++	add	x1, x1, #4
++	msr	elr_el2, x1
++
++	ldp	x29, x30, [sp, #48]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldp	x0, x1, [sp], #64
++	eret
++
++.Lel2_write:
++	bl	shim_el2_emulate_write
++
++	mrs	x0, elr_el2
++	add	x0, x0, #4
++	msr	elr_el2, x0
++
++	ldp	x29, x30, [sp, #48]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldp	x0, x1, [sp], #64
++	eret
++
++handle_sysreg_read:
++	mrs	x2, elr_el2
++	movz	x0, #0x0002
++	movk	x0, #0xC900, lsl #16
++	mov	x3, xzr
++	smc	#0
++
++	cbnz	x0, shim_rejected
++
++	mrs	x2, elr_el2
++	add	x2, x2, #4
++	msr	elr_el2, x2
++
++	mov	x0, x1
++	ldp	x29, x30, [sp, #48]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldr	x1, [sp, #8]
++	add	sp, sp, #64
++	eret
++
++handle_hvc_fwd:
++	ldp	x0, x1, [sp]
++	ldp	x2, x3, [sp, #16]
++	smc	#0
++	ldp	x29, x30, [sp, #48]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldp	x0, x1, [sp], #64
++	eret
++
++shim_el2_emulate_write:
++	mov	x5, #KEY_SCTLR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_sctlr_el1
++	mov	x5, #KEY_TTBR0_EL1
++	cmp	x4, x5
++	b.eq	.Lw_ttbr0_el1
++	mov	x5, #KEY_TCR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_tcr_el1
++	mov	x5, #KEY_MAIR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_mair_el1
++	mov	x5, #KEY_AMAIR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_amair_el1
++	mov	x5, #KEY_CONTEXTIDR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_contextidr_el1
++	mov	x5, #KEY_FAR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_far_el1
++	mov	x5, #KEY_ESR_EL1
++	cmp	x4, x5
++	b.eq	.Lw_esr_el1
++	mov	x5, #KEY_AFSR0_EL1
++	cmp	x4, x5
++	b.eq	.Lw_afsr0_el1
++	mov	x5, #KEY_AFSR1_EL1
++	cmp	x4, x5
++	b.eq	.Lw_afsr1_el1
++	ret
++.Lw_sctlr_el1:		msr	sctlr_el1,    x3;	b .Lw_done
++.Lw_ttbr0_el1:		msr	ttbr0_el1,    x3;	b .Lw_done
++.Lw_tcr_el1:		msr	tcr_el1,      x3;	b .Lw_done
++.Lw_mair_el1:		msr	mair_el1,     x3;	b .Lw_done
++.Lw_amair_el1:		msr	amair_el1,    x3;	b .Lw_done
++.Lw_contextidr_el1:	msr	contextidr_el1, x3;	b .Lw_done
++.Lw_far_el1:		msr	far_el1,      x3;	b .Lw_done
++.Lw_esr_el1:		msr	esr_el1,      x3;	b .Lw_done
++.Lw_afsr0_el1:		msr	afsr0_el1,    x3;	b .Lw_done
++.Lw_afsr1_el1:		msr	afsr1_el1,    x3
++.Lw_done:		isb
++	ret
++
++shim_rejected:
++	ldp	x29, x30, [sp, #48]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldp	x0, x1, [sp], #64
++shim_panic:
++shim_unexpected:
++	b	shim_panic
+diff --git a/services/el2_shim/el2_shim.h b/services/el2_shim/el2_shim.h
+new file mode 100644
+index 0000000..8c6bfad
+--- /dev/null
++++ b/services/el2_shim/el2_shim.h
+@@ -0,0 +1,89 @@
++
++#ifndef EL2_SHIM_H
++#define EL2_SHIM_H
++
++#include <lib/smccc.h>
++#include <lib/utils_def.h>
++
++
++#define EL2_SHIM_FID_TRAP_WRITE	U(0xC9000001)
++#define EL2_SHIM_FID_TRAP_READ	U(0xC9000002)
++
++#define ESR_ISS_SYSREG_OP0_SHIFT	U(20)
++#define ESR_ISS_SYSREG_OP0_MASK	U(0x3)
++#define ESR_ISS_SYSREG_OP2_SHIFT	U(17)
++#define ESR_ISS_SYSREG_OP2_MASK	U(0x7)
++#define ESR_ISS_SYSREG_OP1_SHIFT	U(14)
++#define ESR_ISS_SYSREG_OP1_MASK	U(0x7)
++#define ESR_ISS_SYSREG_CRN_SHIFT	U(10)
++#define ESR_ISS_SYSREG_CRN_MASK	U(0xf)
++#define ESR_ISS_SYSREG_RT_SHIFT	U(5)
++#define ESR_ISS_SYSREG_RT_MASK		U(0x1f)
++#define ESR_ISS_SYSREG_CRM_SHIFT	U(1)
++#define ESR_ISS_SYSREG_CRM_MASK	U(0xf)
++#define ESR_ISS_SYSREG_DIR_MASK	U(0x1)
++
++#define SYSREG_KEY(op0, op1, crn, crm, op2) \
++	(((op0) << 12) | ((op1) << 9) | ((crn) << 5) | ((crm) << 1) | (op2))
++
++#define SYSREG_SCTLR_EL1	SYSREG_KEY(3, 0, 1, 0, 0)
++#define SYSREG_TTBR0_EL1	SYSREG_KEY(3, 0, 2, 0, 0)
++#define SYSREG_TTBR1_EL1	SYSREG_KEY(3, 0, 2, 0, 1)
++#define SYSREG_TCR_EL1		SYSREG_KEY(3, 0, 2, 0, 2)
++#define SYSREG_ESR_EL1		SYSREG_KEY(3, 0, 5, 2, 0)
++#define SYSREG_FAR_EL1		SYSREG_KEY(3, 0, 6, 0, 0)
++#define SYSREG_AFSR0_EL1	SYSREG_KEY(3, 0, 5, 1, 0)
++#define SYSREG_AFSR1_EL1	SYSREG_KEY(3, 0, 5, 1, 1)
++#define SYSREG_MAIR_EL1	SYSREG_KEY(3, 0, 10, 2, 0)
++#define SYSREG_AMAIR_EL1	SYSREG_KEY(3, 0, 10, 3, 0)
++#define SYSREG_CONTEXTIDR_EL1	SYSREG_KEY(3, 0, 13, 0, 1)
++
++static inline unsigned int iss_get_op0(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_OP0_SHIFT) &
++			       ESR_ISS_SYSREG_OP0_MASK);
++}
++
++static inline unsigned int iss_get_op1(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_OP1_SHIFT) &
++			       ESR_ISS_SYSREG_OP1_MASK);
++}
++
++static inline unsigned int iss_get_crn(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_CRN_SHIFT) &
++			       ESR_ISS_SYSREG_CRN_MASK);
++}
++
++static inline unsigned int iss_get_crm(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_CRM_SHIFT) &
++			       ESR_ISS_SYSREG_CRM_MASK);
++}
++
++static inline unsigned int iss_get_op2(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_OP2_SHIFT) &
++			       ESR_ISS_SYSREG_OP2_MASK);
++}
++
++static inline unsigned int iss_get_rt(u_register_t iss)
++{
++	return (unsigned int)((iss >> ESR_ISS_SYSREG_RT_SHIFT) &
++			       ESR_ISS_SYSREG_RT_MASK);
++}
++
++static inline unsigned int iss_get_direction(u_register_t iss)
++{
++	return (unsigned int)(iss & ESR_ISS_SYSREG_DIR_MASK);
++}
++
++static inline unsigned int iss_to_sysreg_key(u_register_t iss)
++{
++	return SYSREG_KEY(iss_get_op0(iss), iss_get_op1(iss),
++			  iss_get_crn(iss), iss_get_crm(iss),
++			  iss_get_op2(iss));
++}
++
++#endif
+diff --git a/services/el2_shim/el2_shim_svc.c b/services/el2_shim/el2_shim_svc.c
+new file mode 100644
+index 0000000..f51cba4
+--- /dev/null
++++ b/services/el2_shim/el2_shim_svc.c
+@@ -0,0 +1,196 @@
++
++#include <assert.h>
++#include <common/debug.h>
++#include <common/runtime_svc.h>
++#include <arch_helpers.h>
++#include <lib/smccc.h>
++
++#include "el2_shim.h"
++
++static inline void write_contextidr_el1(u_register_t val)
++{
++	__asm__ volatile("msr contextidr_el1, %0" : : "r"(val));
++}
++
++static inline u_register_t read_contextidr_el1(void)
++{
++	u_register_t val;
++	__asm__ volatile("mrs %0, contextidr_el1" : "=r"(val));
++	return val;
++}
++
++
++static const char *sysreg_name(unsigned int key)
++{
++	switch (key) {
++	case SYSREG_SCTLR_EL1:		return "SCTLR_EL1";
++	case SYSREG_TTBR0_EL1:		return "TTBR0_EL1";
++	case SYSREG_TTBR1_EL1:		return "TTBR1_EL1";
++	case SYSREG_TCR_EL1:		return "TCR_EL1";
++	case SYSREG_MAIR_EL1:		return "MAIR_EL1";
++	case SYSREG_AMAIR_EL1:		return "AMAIR_EL1";
++	case SYSREG_CONTEXTIDR_EL1:	return "CONTEXTIDR_EL1";
++	case SYSREG_FAR_EL1:		return "FAR_EL1";
++	case SYSREG_ESR_EL1:		return "ESR_EL1";
++	case SYSREG_AFSR0_EL1:		return "AFSR0_EL1";
++	case SYSREG_AFSR1_EL1:		return "AFSR1_EL1";
++	default:			return "UNKNOWN";
++	}
++}
++
++
++static void emulate_sysreg_write(unsigned int reg_key, u_register_t value)
++{
++	switch (reg_key) {
++	case SYSREG_SCTLR_EL1:
++		write_sctlr_el1(value);
++		break;
++	case SYSREG_TTBR0_EL1:
++		write_ttbr0_el1(value);
++		break;
++	case SYSREG_TTBR1_EL1:
++		write_ttbr1_el1(value);
++		break;
++	case SYSREG_TCR_EL1:
++		write_tcr_el1(value);
++		break;
++	case SYSREG_MAIR_EL1:
++		write_mair_el1(value);
++		break;
++	case SYSREG_AMAIR_EL1:
++		write_amair_el1(value);
++		break;
++	case SYSREG_CONTEXTIDR_EL1:
++		write_contextidr_el1(value);
++		break;
++	case SYSREG_FAR_EL1:
++		write_far_el1(value);
++		break;
++	case SYSREG_ESR_EL1:
++		write_esr_el1(value);
++		break;
++	case SYSREG_AFSR0_EL1:
++		write_afsr0_el1(value);
++		break;
++	case SYSREG_AFSR1_EL1:
++		write_afsr1_el1(value);
++		break;
++	default:
++		break;
++	}
++
++	isb();
++}
++
++
++static u_register_t emulate_sysreg_read(unsigned int reg_key)
++{
++	switch (reg_key) {
++	case SYSREG_SCTLR_EL1:
++		return read_sctlr_el1();
++	case SYSREG_TTBR0_EL1:
++		return read_ttbr0_el1();
++	case SYSREG_TTBR1_EL1:
++		return read_ttbr1_el1();
++	case SYSREG_TCR_EL1:
++		return read_tcr_el1();
++	case SYSREG_MAIR_EL1:
++		return read_mair_el1();
++	case SYSREG_AMAIR_EL1:
++		return read_amair_el1();
++	case SYSREG_CONTEXTIDR_EL1:
++		return read_contextidr_el1();
++	case SYSREG_FAR_EL1:
++		return read_far_el1();
++	case SYSREG_ESR_EL1:
++		return read_esr_el1();
++	case SYSREG_AFSR0_EL1:
++		return read_afsr0_el1();
++	case SYSREG_AFSR1_EL1:
++		return read_afsr1_el1();
++	default:
++		return 0;
++	}
++}
++
++
++static uintptr_t el2_shim_smc_handler(uint32_t smc_fid,
++				       u_register_t x1,
++				       u_register_t x2,
++				       u_register_t x3,
++				       u_register_t x4,
++				       void *cookie,
++				       void *handle,
++				       u_register_t flags)
++{
++	u_register_t esr = x1;
++	u_register_t pc = x2;
++	u_register_t rt_value = x3;
++	unsigned int reg_key;
++	int ret;
++
++	if (!is_caller_non_secure(flags)) {
++		SMC_RET1(handle, -1);
++	}
++
++	u_register_t iss = esr & 0x1FFFFFFUL;
++
++	reg_key = iss_to_sysreg_key(iss);
++
++	if (smc_fid == EL2_SHIM_FID_TRAP_WRITE) {
++		switch (reg_key) {
++		case SYSREG_SCTLR_EL1:
++		case SYSREG_TTBR0_EL1:
++		case SYSREG_TTBR1_EL1:
++		case SYSREG_TCR_EL1:
++		case SYSREG_MAIR_EL1:
++		case SYSREG_AMAIR_EL1:
++		case SYSREG_CONTEXTIDR_EL1:
++		case SYSREG_FAR_EL1:
++		case SYSREG_ESR_EL1:
++		case SYSREG_AFSR0_EL1:
++		case SYSREG_AFSR1_EL1:
++			ret = 0;
++			break;
++		default:
++			ERROR("EL2_SHIM W: UNKNOWN key=0x%x val=0x%lx pc=0x%lx\n",
++			      reg_key, rt_value, pc);
++			ret = -1;
++			break;
++		}
++
++		if (ret == 0) {
++			emulate_sysreg_write(reg_key, rt_value);
++		}
++
++		SMC_RET1(handle, ret);
++
++	} else if (smc_fid == EL2_SHIM_FID_TRAP_READ) {
++		u_register_t value = emulate_sysreg_read(reg_key);
++
++		ERROR("EL2_SHIM R: %s val=0x%lx pc=0x%lx\n",
++		      sysreg_name(reg_key), value, pc);
++
++		SMC_RET2(handle, 0, value);
++
++	} else {
++		SMC_RET1(handle, -1);
++	}
++}
++
++
++static int32_t el2_shim_init(void)
++{
++	ERROR("PaDEx EL2 shim init\n");
++	return 0;
++}
++
++
++DECLARE_RT_SVC(
++	el2_shim_svc,
++	OEN_EL2_SHIM_START,
++	OEN_EL2_SHIM_END,
++	SMC_TYPE_FAST,
++	el2_shim_init,
++	el2_shim_smc_handler
++);
+diff --git a/services/std_svc/std_svc_setup.c b/services/std_svc/std_svc_setup.c
+index 39db429..4df2823 100644
+--- a/services/std_svc/std_svc_setup.c
++++ b/services/std_svc/std_svc_setup.c
+@@ -24,6 +24,18 @@
+ #include <smccc_helpers.h>
+ #include <tools_share/uuid.h>
+ 
++#include <services/shadow_svc.h>
++#include <bl31/atom_sched.h>
++#include <bl31/mem_util.h>
++#include <bl31/mmio_util.h>
++#include <bl31/shadow_util.h>
++#include <bl31/shadow_mgmt.h>
++#include <bl31/signature_util.h>
++#include <bl31/secure_util.h>
++#include <bl31/padex_protection.h>
++#include <lib/mmio.h>
++#include <plat/common/platform.h>
++
+ /* Standard Service UUID */
+ static uuid_t arm_svc_uid = {
+ 	{0x5b, 0x90, 0x8d, 0x10},
+@@ -210,3 +222,305 @@ DECLARE_RT_SVC(
+ 		std_svc_setup,
+ 		std_svc_smc_handler
+ );
++
++static int32_t shadow_protector_init(void) {
++	int ret;
++
++	NOTICE("Shadow Protector is registering.\n");
++	ret = padex_protection_init();
++	if (ret != PADEX_PROT_OK) {
++		ERROR("PaDEx protection model initialization failed: %d\n", ret);
++		return 1;
++	}
++
++	return 0;
++}
++
++static int init_flag = 0;
++
++static uintptr_t shadow_protector_smc_handler(uint32_t smc_fid,
++    u_register_t x1,
++    u_register_t x2,
++    u_register_t x3,
++    u_register_t x4,
++    void *cookie,
++    void *handle,
++    u_register_t flags)
++{
++	if (!is_caller_non_secure(flags)) {
++		if (SHADOW_SVC_TZASC_BIND_CONTEXT == smc_fid) {
++			uint32_t slot = x1;
++			uint32_t core_nsaid = x2;
++			uint64_t memory_base = x3;
++			size_t memory_size = x4;
++			uint64_t shadow_base = SMC_GET_GP(handle, CTX_GPREG_X5);
++			size_t shadow_size = SMC_GET_GP(handle, CTX_GPREG_X6);
++
++			SMC_RET1(handle, padex_tzasc_bind_context(slot, core_nsaid,
++							memory_base, memory_size,
++							shadow_base, shadow_size));
++		} else if (SHADOW_SVC_TZASC_UNBIND_CONTEXT == smc_fid) {
++			SMC_RET1(handle, padex_tzasc_unbind_context(x1));
++		} else if (SHADOW_SVC_MCU_FW_MEASURE == smc_fid) {
++			uint64_t digest_words[4];
++
++			digest_words[0] = x3;
++			digest_words[1] = x4;
++			digest_words[2] = SMC_GET_GP(handle, CTX_GPREG_X5);
++			digest_words[3] = SMC_GET_GP(handle, CTX_GPREG_X6);
++			SMC_RET1(handle, padex_mcu_measure_firmware(x1, x2,
++							 (const uint8_t *)digest_words,
++							 sizeof(digest_words)));
++		} else if (SHADOW_SVC_MCU_FW_LOCK == smc_fid) {
++			SMC_RET1(handle, padex_mcu_lock_firmware());
++		} else if (SHADOW_SVC_MCU_FW_VERIFY == smc_fid) {
++			uint64_t digest_words[4];
++
++			digest_words[0] = x1;
++			digest_words[1] = x2;
++			digest_words[2] = x3;
++			digest_words[3] = x4;
++			SMC_RET1(handle, padex_mcu_verify_firmware(
++							 (const uint8_t *)digest_words,
++							 sizeof(digest_words)));
++		}
++
++		ERROR("Secure caller used unsupported PaDEx call: 0x%x\n", smc_fid);
++		panic();
++	}
++
++	if (is_caller_non_secure(flags)) {
++
++		if (SHADOW_SVC_CTX_ALLOC == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++
++			SMC_RET1(handle, padex_context_alloc((uint32_t)x1));
++		} else if (SHADOW_SVC_CTX_RELEASE == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++
++			SMC_RET1(handle, padex_context_release(x1));
++		} else if (SHADOW_SVC_CTX_MEM_ALLOC == smc_fid) {
++			SMC_RET1(handle, padex_context_memory_alloc(x1, (size_t)x2));
++		} else if (SHADOW_SVC_CTX_MEM_FREE == smc_fid) {
++			SMC_RET1(handle, padex_context_memory_free(x1, x2));
++		} else if (SHADOW_SVC_CTX_QUERY == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++
++			SMC_RET1(handle, padex_context_query((unsigned int)x1,
++							     (uint32_t)x2));
++		} else if (SHADOW_SVC_CTX_SHADOW_BIND == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++
++			SMC_RET1(handle, shadow_alloc(x1, (uint32_t)x2,
++						 (uint32_t)x3, x4) != NULL ?
++						 PADEX_PROT_OK : PADEX_PROT_BUSY);
++		} else if (SHADOW_SVC_CTX_SHADOW_UNBIND == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++
++			SMC_RET1(handle, shadow_free_handle(x1) >= 0 ?
++						 PADEX_PROT_OK : PADEX_PROT_NOT_FOUND);
++		} else if (SHADOW_SVC_CTX_MEM_ALLOC_TAG == smc_fid) {
++			SMC_RET1(handle, padex_context_memory_alloc_by_tag(
++						 (uint32_t)x1, (size_t)x2));
++		} else if (SHADOW_SVC_CTX_MEM_FREE_TAG == smc_fid) {
++			SMC_RET1(handle, padex_context_memory_free_by_tag(
++						 (uint32_t)x1, x2));
++		} else if (SHADOW_SVC_INIT == smc_fid) {
++			if ((plat_my_core_pos() != PADEX_HERMES_CORE) ||
++			    (x1 != PADEX_CONTEXT_SHADOW_BASE))
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++			if (1 == init_flag) {
++				ERROR("Shadow Protector has been initialized.\n");
++
++				SMC_RET1(handle, 0xDEADBEEF);
++			} else {
++
++				uintptr_t cma_addr = x1;
++
++				shadow_init(cma_addr);
++				shadow_atom_sched_init();
++
++				init_flag = 1;
++
++				SMC_RET1(handle, 0xCAFEBABE);
++			}
++		} else if (SHADOW_SVC_ALLOC_SEC == smc_fid) {
++			SMC_RET1(handle, 0U);
++		} else if (SHADOW_SVC_ALLOC_MMIO == smc_fid) {
++			SMC_RET1(handle, PADEX_PROT_DENIED);
++		} else if (SHADOW_SVC_ENABLE_IRQ == smc_fid) {
++
++			uint32_t pid = x1;
++
++			shadow_enable_interrupt(pid);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_GET_MMIO == smc_fid) {
++
++			uint32_t pid = x1;
++			uintptr_t shadow_reg = shadow_get_mmio(pid);
++
++			SMC_RET1(handle, shadow_reg);
++		} else if (SHADOW_SVC_LOG_MMIO == smc_fid) {
++
++			uint32_t pid = x1;
++			uint32_t cmd_type = x2;
++			uint64_t cmd_val = x3;
++			uint32_t reg_idx = x4;
++
++			shadow_log_mmio(pid, cmd_type, cmd_val, reg_idx);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_LOG_AS_FULL == smc_fid) {
++			uint32_t pid = x1;
++			uint32_t as_idx = x2;
++			uint32_t cmd_val = x3;
++			uint64_t transtab = x4;
++			uint64_t memattr = SMC_GET_GP(handle, CTX_GPREG_X5);
++			uint64_t lockaddr = SMC_GET_GP(handle, CTX_GPREG_X6);
++			uint64_t transcfg = SMC_GET_GP(handle, CTX_GPREG_X7);
++
++			shadow_log_as_full(pid, as_idx, cmd_val, transtab,
++					   memattr, lockaddr, transcfg);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_DISABLE_IRQ == smc_fid) {
++
++			uint32_t pid = x1;
++
++			shadow_disable_interrupt(pid);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_DEL_MMIO == smc_fid) {
++			SMC_RET1(handle, PADEX_PROT_DENIED);
++		} else if (SHADOW_SVC_DEL_SEC == smc_fid) {
++			SMC_RET1(handle, PADEX_PROT_DENIED);
++		} else if (SHADOW_SVC_EXIT == smc_fid) {
++			if (plat_my_core_pos() != PADEX_HERMES_CORE)
++				SMC_RET1(handle, PADEX_PROT_DENIED);
++			NOTICE("Exiting Shadow Protector.\n");
++
++			shadow_atom_sched_init();
++			shadow_exit();
++			init_flag = 0;
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_STORE_SIG == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t jc = x2;
++			uint64_t sig_word0 = x3;
++			uint64_t sig_word1 = x4;
++			uint64_t sig_word2 = SMC_GET_GP(handle, CTX_GPREG_X5);
++			uint32_t sig_len = (uint32_t)SMC_GET_GP(handle, CTX_GPREG_X6);
++			uint8_t sig[SIZE_OF_HMAC] = { 0 };
++
++			memcpy(sig, &sig_word0, 8);
++			memcpy(sig + 8, &sig_word1, 8);
++			memcpy(sig + 16, &sig_word2, 4);
++
++			store_signature(pid, jc, sig, sig_len);
++
++			SMC_RET1(handle, 0);
++		} else if (SHADOW_SVC_CHECK_SIG == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t job_token = x2;
++
++			int result = check_signature(pid, job_token);
++
++			SMC_RET1(handle, result);
++		} else if (SHADOW_SVC_MAP_GPU_CTX == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t ctx_addr = x2;
++
++			map_gpu_ctx_info(pid, ctx_addr);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_UNMAP_GPU_CTX == smc_fid) {
++			uint32_t pid = x1;
++
++			unmap_gpu_ctx_info(pid);
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_ATOM_SUBMIT_BEGIN == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t ctx_id = x2;
++			uint64_t atom_id = x3;
++			uint64_t jc = x4;
++
++			SMC_RET1(handle, shadow_atom_submit_begin(pid, ctx_id,
++								  atom_id, jc));
++		} else if (SHADOW_SVC_ATOM_FINISH == smc_fid) {
++			uint32_t ticket = x1;
++			uint32_t result = x2;
++
++			SMC_RET1(handle, shadow_atom_finish(ticket, result));
++		} else if (SHADOW_SVC_ATOM_ABORT == smc_fid) {
++			uint32_t ticket = x1;
++			uint32_t reason = x2;
++
++			SMC_RET1(handle, shadow_atom_abort(ticket, reason));
++		} else if (SHADOW_SVC_ATOM_KILL_BEGIN == smc_fid) {
++			uint32_t ticket = x1;
++			uint32_t reason = x2;
++
++			SMC_RET1(handle, shadow_atom_kill_begin(ticket, reason));
++		} else if (SHADOW_SVC_ATOM_QUERY_READY == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t ctx_id = x2;
++			uint64_t atom_id = x3;
++
++			SMC_RET1(handle, shadow_atom_query_ready(pid, ctx_id,
++								 atom_id));
++		} else if (SHADOW_SVC_ATOM_CANCEL_PENDING == smc_fid) {
++			uint32_t pid = x1;
++			uint64_t ctx_id = x2;
++			uint64_t atom_id = x3;
++
++			SMC_RET1(handle, shadow_atom_cancel_pending(pid, ctx_id,
++								    atom_id));
++		} else if (SHADOW_SVC_ATOM_QUERY_STATE == smc_fid) {
++			uint32_t field = x1;
++
++			SMC_RET1(handle, shadow_atom_query_state(field));
++		} else if (SHADOW_SVC_SEC_STATS_QUERY == smc_fid) {
++			uint32_t field = x1;
++
++			SMC_RET1(handle, secure_mem_query_stats(field));
++		} else if (SHADOW_SVC_SEC_STATS_RESET == smc_fid) {
++			secure_mem_reset_stats();
++
++			SMC_RET0(handle);
++		} else if (SHADOW_SVC_DMA_VALIDATE == smc_fid) {
++			struct padex_dma_transaction txn = {
++				.controller = (uint8_t)x1,
++				.channel = (uint8_t)x2,
++				.source = x3,
++				.destination = x4,
++				.length = SMC_GET_GP(handle, CTX_GPREG_X5),
++			};
++
++			SMC_RET1(handle, padex_dma_validate_transaction(&txn));
++		} else {
++			ERROR("Unknown Shadow Protector Call: 0x%x\n", smc_fid);
++
++			panic();
++		}
++	}
++
++	ERROR("Secure Caller is not allowed to call Shadow Protector.\n");
++	panic();
++}
++
++DECLARE_RT_SVC(
++	shadow_prot,
++	OEN_SHADOW_PROT_START,
++	OEN_SHADOW_PROT_END,
++	SMC_TYPE_FAST,
++	shadow_protector_init,
++	shadow_protector_smc_handler
++);

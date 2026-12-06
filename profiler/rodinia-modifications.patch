@@ -1,0 +1,33 @@
+diff -ruN a/opencl/cfd/euler3d.cpp b/opencl/cfd/euler3d.cpp
+--- a/opencl/cfd/euler3d.cpp
++++ b/opencl/cfd/euler3d.cpp
+@@ -273,7 +273,7 @@
+ 		//float* normals;
+ 		{
+ 			std::ifstream file(data_file_name);
+-			if(file==NULL){
++			if(!file){
+ 				throw(string("can not find/open file!"));
+ 			}
+ 			file >> nel;
+diff -ruN a/opencl/hybridsort/hybridsort.c b/opencl/hybridsort/hybridsort.c
+--- a/opencl/hybridsort/hybridsort.c
++++ b/opencl/hybridsort/hybridsort.c
+@@ -24,7 +24,7 @@
+ 
+ // Use a static data size for simplicity
+ //
+-#define SIZE (1000000)
++#define SIZE (100)
+ 
+ #define DATA_SIZE (1024)
+ #define MAX_SOURCE_SIZE (0x100000)
+diff -ruN a/opencl/leukocyte/meschach_lib/config.h b/opencl/leukocyte/meschach_lib/config.h
+--- a/opencl/leukocyte/meschach_lib/config.h
++++ b/opencl/leukocyte/meschach_lib/config.h
+@@ -0,0 +1,5 @@
++#define HAVE_MEMORY_H 1
++#define HAVE_STRING_H 1
++#define HAVE_STDLIB_H 1
++#define HAVE_MATH_H 1
++#define HAVE_MALLOC_H 1

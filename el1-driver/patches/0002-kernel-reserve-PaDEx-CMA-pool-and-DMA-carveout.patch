@@ -1,0 +1,286 @@
+From 6c1c8518354ee0c3a91e10962b98e37a21a7acec Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 2/5] kernel: reserve PaDEx CMA pool and DMA carveout
+
+---
+ drivers/char/mem.c      | 256 ++++++++++++++++++++++++++++++++++++++++
+ init/main.c             |   2 +
+ kernel/dma/contiguous.c |   2 +
+ mm/cma.c                |   1 +
+ 4 files changed, 261 insertions(+)
+
+diff --git a/drivers/char/mem.c b/drivers/char/mem.c
+index 83bf2a4..591427d 100644
+--- a/drivers/char/mem.c
++++ b/drivers/char/mem.c
+@@ -649,12 +649,247 @@ static int open_port(struct inode *inode, struct file *filp)
+ #define write_iter_zero	write_iter_null
+ #define open_mem	open_port
+ 
++#include <linux/printk.h>
++#define MEM_IOCTL_STORE_SIG _IOW('l', 1, unsigned long)
++#define MEM_IOCTL_ENABLE_HERMES _IOW('l', 2, int)
++#define MEM_IOCTL_DISABLE_HERMES _IOW('l', 3, int)
++
++#define SHADOW_SVC_MAP_GPU_CTX   0xC800000D
++#define SHADOW_SVC_UNMAP_GPU_CTX 0xC800000E
++#define SHADOW_SVC_CTX_MEM_ALLOC_TAG 0xC8000026
++#define SHADOW_SVC_CTX_MEM_FREE_TAG  0xC8000027
++
++struct padex_ioctl_alloc_secure {
++	uint64_t size;
++	uint64_t phys_addr;
++};
++
++struct padex_ioctl_free_secure {
++	uint64_t phys_addr;
++};
++
++struct padex_ioctl_job_signature {
++	uint64_t jc_addr;
++	uint64_t sig_addr;
++	uint32_t sig_len;
++	uint32_t _pad;
++};
++
++struct padex_ioctl_gpu_ctx {
++	uint64_t ctx_id;
++};
++
++#define MEM_IOCTL_ALLOC_SECURE   _IOWR('l', 4, struct padex_ioctl_alloc_secure)
++#define MEM_IOCTL_FREE_SECURE    _IOW('l', 5, struct padex_ioctl_free_secure)
++#define MEM_IOCTL_STORE_JOB_SIG  _IOW('l', 6, struct padex_ioctl_job_signature)
++#define MEM_IOCTL_MAP_GPU_CTX    _IOW('l', 7, struct padex_ioctl_gpu_ctx)
++#define MEM_IOCTL_UNMAP_GPU_CTX  _IO('l', 8)
++
++#define SHADOW_SVC_STORE_SIG 0xC800000B
++
++int enable_hermes = 0;
++extern volatile uint8_t secure_stack[1 << 12];
++extern volatile uint64_t secure_stack_ptr[1];
++extern volatile uint64_t normal_stack_ptr[1];
++
++static uint64_t padex_secure_alloc_by_tag(uint64_t size)
++{
++	uint64_t phys_addr;
++
++	asm volatile(
++		"mov x0, %1\n"
++		"mov x1, %2\n"
++		"mov x2, %3\n"
++		"smc #0\n"
++		"mov %0, x0\n"
++		: "=r" (phys_addr)
++		: "r" ((uint64_t)SHADOW_SVC_CTX_MEM_ALLOC_TAG),
++		  "r" ((uint64_t)current->tgid), "r" (size)
++		: "x0", "x1", "x2", "x3", "memory"
++	);
++
++	return phys_addr;
++}
++
++static long padex_secure_free_by_tag(uint64_t phys_addr)
++{
++	long smc_ret;
++
++	asm volatile(
++		"mov x0, %1\n"
++		"mov x1, %2\n"
++		"mov x2, %3\n"
++		"smc #0\n"
++		"mov %0, x0\n"
++		: "=r" (smc_ret)
++		: "r" ((uint64_t)SHADOW_SVC_CTX_MEM_FREE_TAG),
++		  "r" ((uint64_t)current->tgid), "r" (phys_addr)
++		: "x0", "x1", "x2", "x3", "memory"
++	);
++
++	return smc_ret;
++}
++
++static long int memory_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++
++	switch (cmd) {
++	case MEM_IOCTL_STORE_SIG:
++		pr_err("PaDEx: legacy MEM_IOCTL_STORE_SIG is unsupported; use MEM_IOCTL_STORE_JOB_SIG\n");
++		return -ENOTTY;
++
++	case MEM_IOCTL_ENABLE_HERMES:
++		secure_stack_ptr[0] = (uint64_t)secure_stack + sizeof(secure_stack);
++		WRITE_ONCE(enable_hermes, 1);
++		smp_wmb();
++		pr_info("secure_stack_base: %llx\n", (unsigned long long)secure_stack_ptr[0]);
++		pr_info("normal_stack: %llx\n", (unsigned long long)normal_stack_ptr[0]);
++		return 0;
++
++	case MEM_IOCTL_DISABLE_HERMES:
++		WRITE_ONCE(enable_hermes, 0);
++		smp_wmb();
++		pr_info("secure_stack_base: %llx\n", (unsigned long long)secure_stack_ptr[0]);
++		pr_info("normal_stack: %llx\n", (unsigned long long)normal_stack_ptr[0]);
++		return 0;
++
++	case MEM_IOCTL_ALLOC_SECURE: {
++		struct padex_ioctl_alloc_secure req;
++		uint64_t phys_addr;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		phys_addr = padex_secure_alloc_by_tag(req.size);
++		if (!phys_addr)
++			return -ENOMEM;
++
++		req.phys_addr = phys_addr;
++		if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
++			if (padex_secure_free_by_tag(phys_addr))
++				pr_err("PaDEx: failed to roll back secure allocation at 0x%llx\n",
++				       (unsigned long long)phys_addr);
++			return -EFAULT;
++		}
++
++		pr_info("PaDEx: allocated %llu bytes at phys 0x%llx\n",
++			(unsigned long long)req.size,
++			(unsigned long long)req.phys_addr);
++		return 0;
++	}
++
++	case MEM_IOCTL_FREE_SECURE: {
++		struct padex_ioctl_free_secure req;
++		long smc_ret;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		smc_ret = padex_secure_free_by_tag(req.phys_addr);
++		if (smc_ret)
++			return smc_ret < 0 ? (int)smc_ret : -EIO;
++
++		pr_info("PaDEx: freed secure mem at phys 0x%llx\n",
++			(unsigned long long)req.phys_addr);
++		return 0;
++	}
++
++	case MEM_IOCTL_STORE_JOB_SIG: {
++		struct padex_ioctl_job_signature req;
++		uint8_t sig_buf[20];
++		uint64_t sig_word0 = 0;
++		uint64_t sig_word1 = 0;
++		uint64_t sig_word2 = 0;
++		int sig_ret = 0;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		if (req.sig_len == 0 || req.sig_len > sizeof(sig_buf))
++			return -EINVAL;
++
++		if (copy_from_user(sig_buf, (void __user *)req.sig_addr, req.sig_len)) {
++			return -EFAULT;
++		}
++
++		memcpy(&sig_word0, sig_buf, min_t(uint32_t, req.sig_len, 8));
++		if (req.sig_len > 8)
++			memcpy(&sig_word1, sig_buf + 8,
++			       min_t(uint32_t, req.sig_len - 8, 8));
++		if (req.sig_len > 16)
++			memcpy(&sig_word2, sig_buf + 16, req.sig_len - 16);
++
++		asm volatile(
++			"mov x0, %1\n"
++			"mov x1, %2\n"
++			"mov x2, %3\n"
++			"mov x3, %4\n"
++			"mov x4, %5\n"
++			"mov x5, %6\n"
++			"mov x6, %7\n"
++			"smc #0\n"
++			"mov %0, x0\n"
++			: "=r" (sig_ret)
++			: "r" ((uint64_t)SHADOW_SVC_STORE_SIG),
++			  "r" ((uint64_t)current->tgid),
++			  "r" (req.jc_addr),
++			  "r" (sig_word0),
++			  "r" (sig_word1),
++			  "r" (sig_word2),
++			  "r" ((uint64_t)req.sig_len)
++			: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "memory"
++		);
++
++		return sig_ret;
++	}
++
++	case MEM_IOCTL_MAP_GPU_CTX: {
++		struct padex_ioctl_gpu_ctx req;
++
++		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++			return -EFAULT;
++
++		asm volatile(
++			"mov x0, %0\n"
++			"mov x1, %1\n"
++			"mov x2, %2\n"
++			"smc #0\n"
++			:
++			: "r" ((uint64_t)SHADOW_SVC_MAP_GPU_CTX),
++			  "r" ((uint64_t)current->tgid),
++			  "r" (req.ctx_id)
++			: "x0", "x1", "x2", "x3", "memory"
++		);
++
++		return 0;
++	}
++
++	case MEM_IOCTL_UNMAP_GPU_CTX:
++		asm volatile(
++			"mov x0, %0\n"
++			"mov x1, %1\n"
++			"smc #0\n"
++			:
++			: "r" ((uint64_t)SHADOW_SVC_UNMAP_GPU_CTX),
++			  "r" ((uint64_t)current->tgid)
++			: "x0", "x1", "x2", "x3", "memory"
++		);
++
++		return 0;
++
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct file_operations __maybe_unused mem_fops = {
+ 	.llseek		= memory_lseek,
+ 	.read		= read_mem,
+ 	.write		= write_mem,
+ 	.mmap		= mmap_mem,
+ 	.open		= open_mem,
++	.unlocked_ioctl = memory_ioctl,
++	.compat_ioctl = memory_ioctl,
+ #ifndef CONFIG_MMU
+ 	.get_unmapped_area = get_unmapped_area_mem,
+ 	.mmap_capabilities = memory_mmap_capabilities,
+diff --git a/kernel/dma/contiguous.c b/kernel/dma/contiguous.c
+index 6ea80ae..ff0ec35 100644
+--- a/kernel/dma/contiguous.c
++++ b/kernel/dma/contiguous.c
+@@ -439,4 +439,5 @@ static int __init rmem_cma_setup(struct reserved_mem *rmem)
+ 	return 0;
+ }
+ RESERVEDMEM_OF_DECLARE(cma, "shared-dma-pool", rmem_cma_setup);
++RESERVEDMEM_OF_DECLARE(cma_shadow, "mali-shadow-mmio-pool", rmem_cma_setup);
+ #endif
+diff --git a/mm/cma.c b/mm/cma.c
+index 4a978e0..dcae6f6 100644
+--- a/mm/cma.c
++++ b/mm/cma.c
+@@ -146,6 +146,7 @@ static int __init cma_init_reserved_areas(void)
+ {
+ 	int i;
+ 
++	pr_debug("cma_area_count: %d\n", cma_area_count);
+ 	for (i = 0; i < cma_area_count; i++)
+ 		cma_activate_area(&cma_areas[i]);
+ 

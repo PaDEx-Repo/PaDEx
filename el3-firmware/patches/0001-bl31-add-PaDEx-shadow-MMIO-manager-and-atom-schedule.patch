@@ -1,0 +1,3153 @@
+From e62b277046a90aaf7031c5c2bafd8c2df23cb69c Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 1/4] bl31: add PaDEx shadow MMIO manager and atom scheduler
+
+---
+ bl31/atom_sched.c             | 441 +++++++++++++++++
+ bl31/bl31.mk                  |   9 +
+ bl31/bl31_main.c              |   2 +-
+ bl31/mem_util.c               |  67 +++
+ bl31/secure_util.c            | 288 +++++++++++
+ bl31/shadow_mgmt.c            | 542 ++++++++++++++++++++
+ bl31/shadow_util.c            | 896 ++++++++++++++++++++++++++++++++++
+ bl31/signature_util.c         | 205 ++++++++
+ include/bl31/atom_sched.h     |  47 ++
+ include/bl31/list.h           | 832 +++++++++++++++++++++++++++++++
+ include/bl31/mem_util.h       |  14 +
+ include/bl31/mmio_util.h      | 158 ++++++
+ include/bl31/secure_util.h    |  46 ++
+ include/bl31/shadow_mgmt.h    |  21 +
+ include/bl31/shadow_util.h    | 155 ++++++
+ include/bl31/signature_util.h |  51 ++
+ 16 files changed, 3773 insertions(+), 1 deletion(-)
+ create mode 100644 bl31/atom_sched.c
+ create mode 100644 bl31/mem_util.c
+ create mode 100644 bl31/secure_util.c
+ create mode 100644 bl31/shadow_mgmt.c
+ create mode 100644 bl31/shadow_util.c
+ create mode 100644 bl31/signature_util.c
+ create mode 100644 include/bl31/atom_sched.h
+ create mode 100644 include/bl31/list.h
+ create mode 100644 include/bl31/mem_util.h
+ create mode 100644 include/bl31/mmio_util.h
+ create mode 100644 include/bl31/secure_util.h
+ create mode 100644 include/bl31/shadow_mgmt.h
+ create mode 100644 include/bl31/shadow_util.h
+ create mode 100644 include/bl31/signature_util.h
+
+diff --git a/bl31/atom_sched.c b/bl31/atom_sched.c
+new file mode 100644
+index 0000000..2a5ac6e
+--- /dev/null
++++ b/bl31/atom_sched.c
+@@ -0,0 +1,436 @@
++#include <common/debug.h>
++#include <stdbool.h>
++#include <string.h>
++
++#include <bl31/atom_sched.h>
++#include <bl31/signature_util.h>
++#include <bl31/shadow_mgmt.h>
++#include <lib/spinlock.h>
++
++struct shadow_atom_request {
++	uint32_t pid;
++	uint64_t ctx_id;
++	uint64_t atom_id;
++	uint64_t jc;
++	uint64_t addr_lock_tag;
++	uint32_t ticket;
++	uint32_t kill_reason;
++	uint8_t preempt_pending;
++	uint8_t abort_pending;
++};
++
++static spinlock_t gpu_sched_lock;
++static struct shadow_atom_request active_req;
++static struct shadow_atom_request pending_reqs[SHADOW_ATOM_QUEUE_MAX];
++static uint32_t pending_head;
++static uint32_t pending_count;
++static uint32_t next_ticket;
++static uint32_t queue_full_count;
++static uint32_t ticket_mismatch_count;
++static uint32_t stale_active_clear_count;
++static uint32_t forgot_pid_count;
++static inline bool shadow_atom_matches(const struct shadow_atom_request *req,
++				       uint32_t pid, uint64_t ctx_id,
++				       uint64_t atom_id)
++{
++	return req->pid == pid && req->ctx_id == ctx_id &&
++	       req->atom_id == atom_id;
++}
++
++static uint32_t shadow_next_ticket(void)
++{
++	next_ticket++;
++	if (next_ticket == 0U)
++		next_ticket++;
++	return next_ticket;
++}
++
++static int shadow_find_pending(uint32_t pid, uint64_t ctx_id, uint64_t atom_id)
++{
++	uint32_t i;
++
++	for (i = 0U; i < pending_count; i++) {
++		uint32_t idx = (pending_head + i) % SHADOW_ATOM_QUEUE_MAX;
++
++		if (shadow_atom_matches(&pending_reqs[idx], pid, ctx_id, atom_id))
++			return (int)idx;
++	}
++
++	return -1;
++}
++
++static bool shadow_addr_lock_valid(const struct shadow_atom_request *req,
++				   uint64_t current_tag)
++{
++	if (req->addr_lock_tag == 0U || current_tag == 0U)
++		return true;
++
++	return req->addr_lock_tag == current_tag;
++}
++
++static uint32_t shadow_clear_active_locked(bool clear_replay_metadata)
++{
++	uint32_t pid = active_req.pid;
++
++	if (active_req.ticket == 0U)
++		return 0U;
++
++	memset(&active_req, 0, sizeof(active_req));
++	if (clear_replay_metadata)
++		shadow_clear_replay_metadata(pid);
++
++	return pid;
++}
++
++static void shadow_remove_pending_by_index(uint32_t idx)
++{
++	uint32_t i;
++
++	if (pending_count == 0U)
++		return;
++
++	for (i = idx; i != ((pending_head + pending_count - 1U) %
++			    SHADOW_ATOM_QUEUE_MAX);
++	     i = (i + 1U) % SHADOW_ATOM_QUEUE_MAX) {
++		uint32_t next = (i + 1U) % SHADOW_ATOM_QUEUE_MAX;
++
++		pending_reqs[i] = pending_reqs[next];
++	}
++
++	memset(&pending_reqs[(pending_head + pending_count - 1U) %
++			     SHADOW_ATOM_QUEUE_MAX],
++	       0, sizeof(pending_reqs[0]));
++	pending_count--;
++}
++
++static void shadow_drop_stale_pending_locked(void)
++{
++	while (pending_count != 0U) {
++		uint64_t current_tag;
++		struct shadow_atom_request *head = &pending_reqs[pending_head];
++
++		current_tag = shadow_get_addr_lock_tag(head->pid);
++		if (head->addr_lock_tag == 0U || current_tag == 0U ||
++		    head->addr_lock_tag == current_tag)
++			break;
++
++		memset(head, 0, sizeof(*head));
++		pending_head = (pending_head + 1U) % SHADOW_ATOM_QUEUE_MAX;
++		pending_count--;
++	}
++}
++
++static int shadow_enqueue_pending(uint32_t pid, uint64_t ctx_id,
++				  uint64_t atom_id, uint64_t jc)
++{
++	uint32_t idx;
++
++	if (pending_count >= SHADOW_ATOM_QUEUE_MAX) {
++		queue_full_count++;
++		ERROR("PaDEx: pending queue full pid=%u atom=0x%lx\n",
++		      pid, atom_id);
++		return -1;
++	}
++
++	idx = (pending_head + pending_count) % SHADOW_ATOM_QUEUE_MAX;
++	memset(&pending_reqs[idx], 0, sizeof(pending_reqs[idx]));
++	pending_reqs[idx].pid = pid;
++	pending_reqs[idx].ctx_id = ctx_id;
++	pending_reqs[idx].atom_id = atom_id;
++	pending_reqs[idx].jc = jc;
++	pending_count++;
++
++	return 0;
++}
++
++static void shadow_pop_pending_head(struct shadow_atom_request *req)
++{
++	*req = pending_reqs[pending_head];
++	memset(&pending_reqs[pending_head], 0, sizeof(pending_reqs[pending_head]));
++	pending_head = (pending_head + 1U) % SHADOW_ATOM_QUEUE_MAX;
++	pending_count--;
++}
++
++static uint64_t shadow_pack_submit(uint32_t status, uint32_t ticket)
++{
++	return ((uint64_t)ticket << 32) | (uint64_t)status;
++}
++
++static uint64_t shadow_atom_try_grant_locked(uint32_t pid, uint64_t ctx_id,
++					     uint64_t atom_id, uint64_t jc,
++					     bool allow_enqueue)
++{
++	uint64_t ret;
++	uint64_t addr_lock_tag = shadow_get_addr_lock_tag(pid);
++	int pending_idx;
++
++	shadow_drop_stale_pending_locked();
++
++	if (active_req.ticket != 0U &&
++	    shadow_atom_matches(&active_req, pid, ctx_id, atom_id)) {
++		if (!shadow_addr_lock_valid(&active_req, addr_lock_tag)) {
++			stale_active_clear_count++;
++			ERROR("PaDEx: active owner tag changed pid=%u atom=0x%lx ticket=%u\n",
++			      pid, atom_id, active_req.ticket);
++			shadow_clear_active_locked(true);
++			return shadow_pack_submit(SHADOW_ATOM_SUBMIT_DENIED, 0U);
++		}
++
++		return shadow_pack_submit(SHADOW_ATOM_SUBMIT_GRANTED,
++					  active_req.ticket);
++	}
++
++	if (active_req.ticket == 0U && pending_count == 0U) {
++		memset(&active_req, 0, sizeof(active_req));
++		active_req.pid = pid;
++		active_req.ctx_id = ctx_id;
++		active_req.atom_id = atom_id;
++		active_req.jc = jc;
++		active_req.addr_lock_tag = addr_lock_tag;
++		active_req.ticket = shadow_next_ticket();
++		return shadow_pack_submit(SHADOW_ATOM_SUBMIT_GRANTED,
++					  active_req.ticket);
++	}
++
++	if (active_req.ticket == 0U && pending_count != 0U &&
++	    shadow_atom_matches(&pending_reqs[pending_head], pid, ctx_id,
++				atom_id)) {
++		if (!shadow_addr_lock_valid(&pending_reqs[pending_head],
++					    addr_lock_tag)) {
++			ERROR("PaDEx: pending head tag changed pid=%u atom=0x%lx\n",
++			      pid, atom_id);
++			shadow_remove_pending_by_index(pending_head);
++			return shadow_pack_submit(SHADOW_ATOM_SUBMIT_DENIED, 0U);
++		}
++		shadow_pop_pending_head(&active_req);
++		active_req.jc = jc;
++		active_req.addr_lock_tag = addr_lock_tag;
++		active_req.ticket = shadow_next_ticket();
++		return shadow_pack_submit(SHADOW_ATOM_SUBMIT_GRANTED,
++					  active_req.ticket);
++	}
++
++	pending_idx = shadow_find_pending(pid, ctx_id, atom_id);
++	if (pending_idx >= 0) {
++		if (!shadow_addr_lock_valid(&pending_reqs[pending_idx],
++					    addr_lock_tag)) {
++			ERROR("PaDEx: pending atom tag changed pid=%u atom=0x%lx\n",
++			      pid, atom_id);
++			shadow_remove_pending_by_index((uint32_t)pending_idx);
++			return shadow_pack_submit(SHADOW_ATOM_SUBMIT_DENIED, 0U);
++		}
++
++		return shadow_pack_submit(SHADOW_ATOM_SUBMIT_QUEUED, 0U);
++	}
++
++	if (!allow_enqueue)
++		return shadow_pack_submit(SHADOW_ATOM_SUBMIT_DENIED, 0U);
++
++	if (shadow_enqueue_pending(pid, ctx_id, atom_id, jc) == 0) {
++		int idx = shadow_find_pending(pid, ctx_id, atom_id);
++
++		if (idx >= 0)
++			pending_reqs[idx].addr_lock_tag = addr_lock_tag;
++		ret = shadow_pack_submit(SHADOW_ATOM_SUBMIT_QUEUED, 0U);
++		return ret;
++	}
++
++	return shadow_pack_submit(SHADOW_ATOM_SUBMIT_DENIED, 0U);
++}
++
++void shadow_atom_sched_init(void)
++{
++	spin_lock(&gpu_sched_lock);
++	memset(&active_req, 0, sizeof(active_req));
++	memset(pending_reqs, 0, sizeof(pending_reqs));
++	pending_head = 0U;
++	pending_count = 0U;
++	next_ticket = 0U;
++	spin_unlock(&gpu_sched_lock);
++}
++
++uint64_t shadow_atom_submit_begin(uint32_t pid, uint64_t ctx_id,
++				  uint64_t atom_id, uint64_t jc)
++{
++	uint64_t ret;
++
++	spin_lock(&gpu_sched_lock);
++	ret = shadow_atom_try_grant_locked(pid, ctx_id, atom_id, jc, true);
++	spin_unlock(&gpu_sched_lock);
++	return ret;
++}
++
++uint64_t shadow_atom_query_ready(uint32_t pid, uint64_t ctx_id,
++				 uint64_t atom_id)
++{
++	uint64_t ret;
++
++	spin_lock(&gpu_sched_lock);
++	ret = shadow_atom_try_grant_locked(pid, ctx_id, atom_id, 0, false);
++	spin_unlock(&gpu_sched_lock);
++	return ret;
++}
++
++uint64_t shadow_atom_query_state(uint32_t field)
++{
++	uint64_t ret = 0U;
++
++	spin_lock(&gpu_sched_lock);
++	switch (field) {
++	case SHADOW_ATOM_QUERY_STATE_SUMMARY: {
++		uint32_t flags = 0U;
++
++		if (active_req.ticket != 0U)
++			flags |= SHADOW_ATOM_STATE_FLAG_ACTIVE;
++		if (active_req.preempt_pending != 0U)
++			flags |= SHADOW_ATOM_STATE_FLAG_PREEMPT_PENDING;
++		if (active_req.abort_pending != 0U)
++			flags |= SHADOW_ATOM_STATE_FLAG_ABORT_PENDING;
++
++		ret = ((uint64_t)active_req.ticket << 32) |
++		      ((uint64_t)active_req.kill_reason << 24) |
++		      ((uint64_t)flags << 16) |
++		      (uint64_t)pending_count;
++		break;
++	}
++	case SHADOW_ATOM_QUERY_STATE_PID:
++		ret = (uint64_t)active_req.pid;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_CTX_ID:
++		ret = active_req.ctx_id;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_ATOM_ID:
++		ret = active_req.atom_id;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_JC:
++		ret = active_req.jc;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_ADDR_LOCK_TAG:
++		ret = active_req.addr_lock_tag;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_COUNTERS0:
++		ret = ((uint64_t)stale_active_clear_count << 32) |
++		      (uint64_t)ticket_mismatch_count;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_COUNTERS1:
++		ret = ((uint64_t)forgot_pid_count << 32) |
++		      (uint64_t)queue_full_count;
++		break;
++	case SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS0:
++		ret = signature_query_state(0U);
++		break;
++	case SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS1:
++		ret = signature_query_state(1U);
++		break;
++	case SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS2:
++		ret = signature_query_state(2U);
++		break;
++	default:
++		ERROR("PaDEx: unknown query state field=%u\n", field);
++		break;
++	}
++	spin_unlock(&gpu_sched_lock);
++
++	return ret;
++}
++
++int shadow_atom_finish(uint32_t ticket, uint32_t result)
++{
++	(void)result;
++
++	spin_lock(&gpu_sched_lock);
++	if (active_req.ticket == 0U || active_req.ticket != ticket) {
++		ticket_mismatch_count++;
++		ERROR("PaDEx: finish ticket mismatch ticket=%u active=%u\n",
++		      ticket, active_req.ticket);
++		spin_unlock(&gpu_sched_lock);
++		return -1;
++	}
++
++	shadow_clear_active_locked(true);
++	spin_unlock(&gpu_sched_lock);
++
++	return 0;
++}
++
++int shadow_atom_abort(uint32_t ticket, uint32_t reason)
++{
++	(void)reason;
++
++	spin_lock(&gpu_sched_lock);
++	if (active_req.ticket == 0U || active_req.ticket != ticket) {
++		ticket_mismatch_count++;
++		ERROR("PaDEx: abort ticket mismatch ticket=%u active=%u reason=%u\n",
++		      ticket, active_req.ticket, reason);
++		spin_unlock(&gpu_sched_lock);
++		return -1;
++	}
++
++	shadow_clear_active_locked(true);
++	spin_unlock(&gpu_sched_lock);
++
++	return 0;
++}
++
++int shadow_atom_kill_begin(uint32_t ticket, uint32_t reason)
++{
++	spin_lock(&gpu_sched_lock);
++	if (active_req.ticket == 0U || active_req.ticket != ticket) {
++		ticket_mismatch_count++;
++		ERROR("PaDEx: kill ticket mismatch ticket=%u active=%u reason=%u\n",
++		      ticket, active_req.ticket, reason);
++		spin_unlock(&gpu_sched_lock);
++		return -1;
++	}
++
++	active_req.kill_reason = reason;
++	if (reason == SHADOW_ATOM_KILL_SOFT_STOP)
++		active_req.preempt_pending = 1U;
++	else
++		active_req.abort_pending = 1U;
++
++	spin_unlock(&gpu_sched_lock);
++	return 0;
++}
++
++int shadow_atom_cancel_pending(uint32_t pid, uint64_t ctx_id, uint64_t atom_id)
++{
++	int idx;
++
++	spin_lock(&gpu_sched_lock);
++	idx = shadow_find_pending(pid, ctx_id, atom_id);
++	if (idx >= 0) {
++		shadow_remove_pending_by_index((uint32_t)idx);
++		spin_unlock(&gpu_sched_lock);
++		return 0;
++	}
++
++	ERROR("PaDEx: cancel pending miss pid=%u atom=0x%lx\n", pid, atom_id);
++	spin_unlock(&gpu_sched_lock);
++	return -1;
++}
++
++void shadow_atom_forget_pid(uint32_t pid)
++{
++	uint32_t i = 0U;
++
++	spin_lock(&gpu_sched_lock);
++	if (active_req.ticket != 0U && active_req.pid == pid) {
++		forgot_pid_count++;
++		ERROR("PaDEx: forgetting active owner for pid=%u ticket=%u\n",
++		      pid, active_req.ticket);
++		shadow_clear_active_locked(false);
++	}
++
++	while (i < pending_count) {
++		uint32_t idx = (pending_head + i) % SHADOW_ATOM_QUEUE_MAX;
++
++		if (pending_reqs[idx].pid == pid) {
++			forgot_pid_count++;
++			shadow_remove_pending_by_index(idx);
++			continue;
++		}
++		i++;
++	}
++	spin_unlock(&gpu_sched_lock);
++}
+diff --git a/bl31/bl31.mk b/bl31/bl31.mk
+index e751824..8723df2 100644
+--- a/bl31/bl31.mk
++++ b/bl31/bl31.mk
+@@ -33,10 +33,19 @@ BL31_SOURCES		+=	bl31/bl31_main.c				\
+ 				bl31/aarch64/ea_delegate.S			\
+ 				bl31/aarch64/runtime_exceptions.S		\
+ 				bl31/bl31_context_mgmt.c			\
++				bl31/atom_sched.c				\
++				bl31/mem_util.c				\
++				bl31/shadow_util.c				\
++				bl31/shadow_mgmt.c				\
++				bl31/signature_util.c			\
++				bl31/secure_util.c				\
++				bl31/padex_protection.c			\
+ 				common/runtime_svc.c				\
+ 				lib/cpus/aarch64/dsu_helpers.S			\
+ 				plat/common/aarch64/platform_mp_stack.S		\
+ 				services/arm_arch_svc/arm_arch_svc_setup.c	\
++				services/el2_shim/el2_shim_svc.c		\
++				services/el2_shim/aarch64/el2_shim_exceptions.S	\
+ 				services/std_svc/std_svc_setup.c		\
+ 				${PSCI_LIB_SOURCES}				\
+ 				${SPMD_SOURCES}					\
+diff --git a/bl31/bl31_main.c b/bl31/bl31_main.c
+index 9ac10e2..9f34a3d 100644
+--- a/bl31/bl31_main.c
++++ b/bl31/bl31_main.c
+@@ -242,7 +242,7 @@ void __init bl31_prepare_next_image_entry(void)
+ #endif
+ 
+ 	/* Determine which image to execute next */
+-	image_type = bl31_get_next_image_type();
++	image_type = bl31_get_next_image_type();
+ 
+ 	/* Program EL3 registers to enable entry into the next EL */
+ 	next_image_info = bl31_plat_get_next_image_ep_info(image_type);
+diff --git a/bl31/mem_util.c b/bl31/mem_util.c
+new file mode 100644
+index 0000000..da58916
+--- /dev/null
++++ b/bl31/mem_util.c
+@@ -0,0 +1,64 @@
++#include <common/debug.h>
++#include <bl31/mem_util.h>
++#include <lib/mmio.h>
++
++
++void fast_memset(void *dst, unsigned long val, size_t size)
++{
++    size_t _size = size / 64 * 64;
++
++    for (unsigned long addr = (unsigned long)dst; addr < (unsigned long)dst + _size; addr += 64)
++    {
++        ((uint64_t *)addr)[0] = val;
++        ((uint64_t *)addr)[1] = val;
++        ((uint64_t *)addr)[2] = val;
++        ((uint64_t *)addr)[3] = val;
++        ((uint64_t *)addr)[4] = val;
++        ((uint64_t *)addr)[5] = val;
++        ((uint64_t *)addr)[6] = val;
++        ((uint64_t *)addr)[7] = val;
++    }
++    memset((void *)((uint64_t)dst + _size), val, size - _size);
++}
++
++void fast_memcpy(void *dst, void *src, size_t size)
++{
++    uint8_t *d = (uint8_t *)dst;
++    uint8_t *s = (uint8_t *)src;
++    long long remain;
++
++    for (remain = size; remain - 32 >= 0; d += 32, s += 32, remain -= 32)
++    {
++        ((uint64_t *)d)[0] = ((uint64_t *)s)[0];
++        ((uint64_t *)d)[1] = ((uint64_t *)s)[1];
++        ((uint64_t *)d)[2] = ((uint64_t *)s)[2];
++        ((uint64_t *)d)[3] = ((uint64_t *)s)[3];
++    }
++    while (remain > 0) {
++        *d++ = *s++;
++        remain--;
++    }
++}
++
++void mmio_memcpy(void *dst, void *src, size_t size)
++{
++    uint8_t *d = (uint8_t *)dst;
++    uint8_t *s = (uint8_t *)src;
++    long long remain;
++
++    for (remain = size; remain - 32 >= 0; d += 32, s += 32, remain -= 32)
++    {
++        mmio_write_32((uintptr_t)(d), mmio_read_32((uintptr_t)(s)));
++        mmio_write_32((uintptr_t)(d + 4), mmio_read_32((uintptr_t)(s + 4)));
++        mmio_write_32((uintptr_t)(d + 8), mmio_read_32((uintptr_t)(s + 8)));
++        mmio_write_32((uintptr_t)(d + 12), mmio_read_32((uintptr_t)(s + 12)));
++        mmio_write_32((uintptr_t)(d + 16), mmio_read_32((uintptr_t)(s + 16)));
++        mmio_write_32((uintptr_t)(d + 20), mmio_read_32((uintptr_t)(s + 20)));
++        mmio_write_32((uintptr_t)(d + 24), mmio_read_32((uintptr_t)(s + 24)));
++        mmio_write_32((uintptr_t)(d + 28), mmio_read_32((uintptr_t)(s + 28)));
++    }
++    while (remain >= 4) {
++        mmio_write_32((uintptr_t)d, mmio_read_32((uintptr_t)s));
++        d += 4; s += 4; remain -= 4;
++    }
++}
+diff --git a/bl31/secure_util.c b/bl31/secure_util.c
+new file mode 100644
+index 0000000..08b24fb
+--- /dev/null
++++ b/bl31/secure_util.c
+@@ -0,0 +1,264 @@
++#include <stdint.h>
++#include <string.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include "bl31/secure_util.h"
++#include <lib/spinlock.h>
++
++
++static uint8_t  page_bitmap[BITMAP_SIZE];
++static uint16_t alloc_npage[PAGES_COUNT];
++static spinlock_t secure_mem_lock;
++
++typedef struct {
++	uintptr_t phys;
++	uint32_t  nr_pages;
++} overflow_slot_t;
++
++static overflow_slot_t overflow_slots[OVERFLOW_MAX_SLOTS];
++static uintptr_t       overflow_bump    = SECURE_OVERFLOW_BASE;
++static uint32_t        overflow_active  = 0;
++
++static uint64_t secure_alloc_count;
++static uint64_t secure_free_count;
++static uint64_t secure_total_alloc_bytes;
++static uint64_t secure_total_free_bytes;
++static uint64_t secure_current_bytes;
++static uint64_t secure_peak_bytes;
++
++void secure_mem_init(void)
++{
++	memset(page_bitmap, 0, BITMAP_SIZE);
++	memset(alloc_npage, 0, sizeof(alloc_npage));
++	memset(overflow_slots, 0, sizeof(overflow_slots));
++	overflow_bump   = SECURE_OVERFLOW_BASE;
++	overflow_active = 0;
++	secure_alloc_count = 0;
++	secure_free_count  = 0;
++	secure_total_alloc_bytes = 0;
++	secure_total_free_bytes  = 0;
++	secure_current_bytes = 0;
++	secure_peak_bytes    = 0;
++}
++
++void secure_mem_reset_stats(void)
++{
++	spin_lock(&secure_mem_lock);
++	secure_alloc_count = 0;
++	secure_free_count  = 0;
++	secure_total_alloc_bytes = 0;
++	secure_total_free_bytes  = 0;
++	secure_peak_bytes = secure_current_bytes;
++	spin_unlock(&secure_mem_lock);
++}
++
++
++static bool is_page_allocated(size_t idx)
++{
++	if (idx >= PAGES_COUNT)
++		return true;
++	return (page_bitmap[idx / 8] & (1u << (idx % 8))) != 0;
++}
++
++static void set_page_status(size_t idx, bool allocated)
++{
++	if (idx >= PAGES_COUNT)
++		return;
++	if (allocated)
++		page_bitmap[idx / 8] |=  (uint8_t)(1u << (idx % 8));
++	else
++		page_bitmap[idx / 8] &= ~(uint8_t)(1u << (idx % 8));
++}
++
++static size_t find_free_pages(size_t num_pages)
++{
++	size_t start = 0, run = 0, i;
++
++	for (i = 0; i < PAGES_COUNT; i++) {
++		if (!is_page_allocated(i)) {
++			if (run == 0)
++				start = i;
++			if (++run >= num_pages)
++				return start;
++		} else {
++			run = 0;
++		}
++	}
++	return PAGES_COUNT;
++}
++
++
++static void *overflow_alloc(size_t size)
++{
++	uint32_t nr_pages = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
++	uintptr_t phys;
++	int slot;
++
++	if (overflow_active == 0)
++		overflow_bump = SECURE_OVERFLOW_BASE;
++
++	if (overflow_bump + (uintptr_t)nr_pages * PAGE_SIZE > SECURE_OVERFLOW_LIMIT)
++		return NULL;
++
++	for (slot = 0; slot < OVERFLOW_MAX_SLOTS; slot++) {
++		if (overflow_slots[slot].phys == 0)
++			break;
++	}
++	if (slot == OVERFLOW_MAX_SLOTS)
++		return NULL;
++
++	phys = overflow_bump;
++	overflow_bump += (uintptr_t)nr_pages * PAGE_SIZE;
++	overflow_slots[slot].phys     = phys;
++	overflow_slots[slot].nr_pages = nr_pages;
++	overflow_active++;
++	return (void *)phys;
++}
++
++static bool overflow_free(uintptr_t addr)
++{
++	int i;
++
++	for (i = 0; i < OVERFLOW_MAX_SLOTS; i++) {
++		if (overflow_slots[i].phys == addr) {
++			overflow_slots[i].phys     = 0;
++			overflow_slots[i].nr_pages = 0;
++			if (--overflow_active == 0)
++				overflow_bump = SECURE_OVERFLOW_BASE;
++			return true;
++		}
++	}
++	return false;
++}
++
++static size_t overflow_nr_pages(uintptr_t addr)
++{
++	int i;
++
++	for (i = 0; i < OVERFLOW_MAX_SLOTS; i++) {
++		if (overflow_slots[i].phys == addr)
++			return overflow_slots[i].nr_pages;
++	}
++	return 0;
++}
++
++
++void *secure_mem_alloc(size_t size)
++{
++	size_t num_pages, start_page;
++	void  *addr;
++	size_t bytes_acc;
++
++	if (size == 0)
++		return NULL;
++
++	num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
++
++	spin_lock(&secure_mem_lock);
++
++	if (num_pages > PAGES_COUNT) {
++		addr = overflow_alloc(size);
++	} else {
++		start_page = find_free_pages(num_pages);
++		if (start_page >= PAGES_COUNT) {
++			addr = overflow_alloc(size);
++			if (!addr) {
++				spin_unlock(&secure_mem_lock);
++				return NULL;
++			}
++			goto out_account;
++		}
++		size_t i;
++		for (i = 0; i < num_pages; i++)
++			set_page_status(start_page + i, true);
++		alloc_npage[start_page] = (uint16_t)num_pages;
++		addr = (void *)(SECURE_MEM_BASE + start_page * PAGE_SIZE);
++	}
++
++	if (!addr) {
++		spin_unlock(&secure_mem_lock);
++		return NULL;
++	}
++
++out_account:
++	bytes_acc = num_pages * PAGE_SIZE;
++	secure_alloc_count++;
++	secure_total_alloc_bytes += bytes_acc;
++	secure_current_bytes     += bytes_acc;
++	if (secure_current_bytes > secure_peak_bytes)
++		secure_peak_bytes = secure_current_bytes;
++
++	spin_unlock(&secure_mem_lock);
++	return addr;
++}
++
++void secure_mem_free(void *ptr)
++{
++	uintptr_t addr;
++	size_t    page_index, num_pages, bytes_freed;
++
++	if (ptr == NULL)
++		return;
++
++	addr = (uintptr_t)ptr;
++
++	spin_lock(&secure_mem_lock);
++
++	if (addr >= SECURE_OVERFLOW_BASE && addr < SECURE_OVERFLOW_LIMIT) {
++		num_pages = overflow_nr_pages(addr);
++		if (num_pages == 0) {
++			spin_unlock(&secure_mem_lock);
++			return;
++		}
++		overflow_free(addr);
++	} else if (addr >= SECURE_MEM_BASE && addr < SECURE_MEM_BASE + SECURE_MEM_SIZE) {
++		page_index = (addr - SECURE_MEM_BASE) / PAGE_SIZE;
++		num_pages  = alloc_npage[page_index];
++		if (num_pages == 0) {
++			spin_unlock(&secure_mem_lock);
++			return;
++		}
++		size_t i;
++		for (i = 0; i < num_pages; i++)
++			set_page_status(page_index + i, false);
++		alloc_npage[page_index] = 0;
++	} else {
++		spin_unlock(&secure_mem_lock);
++		return;
++	}
++
++	bytes_freed = num_pages * PAGE_SIZE;
++	secure_free_count++;
++	secure_total_free_bytes += bytes_freed;
++	if (secure_current_bytes >= bytes_freed)
++		secure_current_bytes -= bytes_freed;
++	else
++		secure_current_bytes = 0;
++
++	spin_unlock(&secure_mem_lock);
++}
++
++uint64_t secure_mem_query_stats(uint32_t field)
++{
++	uint64_t value;
++
++	spin_lock(&secure_mem_lock);
++	switch (field) {
++	case SECURE_MEM_STATS_ALLOC_COUNT:
++		value = secure_alloc_count;      break;
++	case SECURE_MEM_STATS_FREE_COUNT:
++		value = secure_free_count;       break;
++	case SECURE_MEM_STATS_TOTAL_ALLOC_BYTES:
++		value = secure_total_alloc_bytes; break;
++	case SECURE_MEM_STATS_TOTAL_FREE_BYTES:
++		value = secure_total_free_bytes;  break;
++	case SECURE_MEM_STATS_CURRENT_BYTES:
++		value = secure_current_bytes;    break;
++	case SECURE_MEM_STATS_PEAK_BYTES:
++		value = secure_peak_bytes;       break;
++	default:
++		value = 0;                       break;
++	}
++	spin_unlock(&secure_mem_lock);
++	return value;
++}
+diff --git a/bl31/shadow_mgmt.c b/bl31/shadow_mgmt.c
+new file mode 100644
+index 0000000..18f9caf
+--- /dev/null
++++ b/bl31/shadow_mgmt.c
+@@ -0,0 +1,479 @@
++#include <bl31/shadow_util.h>
++#include <bl31/shadow_mgmt.h>
++#include <bl31/padex_protection.h>
++#include <lib/spinlock.h>
++
++
++#define MAX_SIZEOF_COMMAND_REGS MAX_VAL(sizeof(struct js_command_regs), sizeof(struct as_command_regs))
++
++
++LIST_HEAD(shadow_gpu_mmio_list);
++
++uint8_t shadow_region_in_use[SHADOW_GPU_MMIO_MAX];
++struct shadow_gpu_mmio shadow_gpu_mmio_array[SHADOW_GPU_MMIO_MAX];
++uintptr_t shadow_mmio_cma_base;
++spinlock_t shadow_lock;
++static int gpu_reset_in_progress;
++
++extern uint8_t global_command_regs[COMMAND_REGS_MAX][MAX_SIZEOF_COMMAND_REGS];
++extern uint8_t global_command_regs_in_use[COMMAND_REGS_MAX];
++
++
++void shadow_init(uintptr_t cma_addr)
++{
++
++    memset(shadow_region_in_use, 0, sizeof(shadow_region_in_use));
++    memset(shadow_gpu_mmio_array, 0, sizeof(shadow_gpu_mmio_array));
++    memset(global_command_regs_in_use, 0, sizeof(global_command_regs_in_use));
++    memset(global_command_regs, 0, sizeof(global_command_regs));
++
++    shadow_mmio_cma_base = cma_addr;
++}
++
++void shadow_exit(void)
++{
++    struct shadow_gpu_mmio *gpu_mmio, *tmp;
++    struct command_regs *cmd, *cmd_tmp;
++    int idx;
++
++    spin_lock(&shadow_lock);
++
++    list_for_each_entry_safe(gpu_mmio, tmp, &shadow_gpu_mmio_list, list)
++    {
++        list_for_each_entry_safe(cmd, cmd_tmp, &gpu_mmio->commands_list, list)
++        {
++            list_del(&cmd->list);
++            idx = cmd->idx;
++            global_command_regs_in_use[idx] = 0;
++        }
++
++        list_del(&gpu_mmio->list);
++        idx = gpu_mmio->idx;
++        shadow_region_in_use[idx] = 0;
++        memset(&shadow_gpu_mmio_array[idx], 0, sizeof(shadow_gpu_mmio_array[idx]));
++    }
++
++    memset(global_command_regs_in_use, 0, sizeof(global_command_regs_in_use));
++    memset(global_command_regs, 0, sizeof(global_command_regs));
++
++    spin_unlock(&shadow_lock);
++
++    NOTICE("Shadow Protector cleaned up.\n");
++}
++
++struct shadow_gpu_mmio *shadow_alloc(uint64_t context_handle, uint32_t pid,
++				    uint32_t ppid, uintptr_t virt_addr)
++{
++    struct shadow_gpu_mmio *gpu_mmio;
++    uintptr_t phys_addr;
++    unsigned int idx;
++
++    idx = padex_context_handle_slot(context_handle);
++    phys_addr = padex_context_shadow_base(context_handle);
++    if ((idx >= SHADOW_GPU_MMIO_MAX) ||
++        (phys_addr != shadow_mmio_cma_base + (idx * GPU_MMIO_SIZE))) {
++        ERROR("Invalid PaDEx context/shadow tuple: handle=0x%llx base=0x%lx\n",
++              (unsigned long long)context_handle, phys_addr);
++        return NULL;
++    }
++
++    spin_lock(&shadow_lock);
++
++    list_for_each_entry(gpu_mmio, &shadow_gpu_mmio_list, list) {
++        if (gpu_mmio->pid == pid) {
++            if (gpu_mmio->context_handle != context_handle) {
++                spin_unlock(&shadow_lock);
++                ERROR("PID %u already owns another PaDEx context\n", pid);
++                return NULL;
++            }
++            gpu_mmio->virt_shadow_reg = virt_addr;
++            spin_unlock(&shadow_lock);
++            return gpu_mmio;
++        }
++    }
++
++    if (shadow_region_in_use[idx] != 0U)
++    {
++        spin_unlock(&shadow_lock);
++        ERROR("PaDEx shadow slot %u is already in use\n", idx);
++        return NULL;
++    }
++	shadow_region_in_use[idx] = 1U;
++
++    gpu_mmio = &shadow_gpu_mmio_array[idx];
++
++	gpu_mmio->context_handle = context_handle;
++    gpu_mmio->pid = pid;
++    gpu_mmio->ppid = ppid;
++    gpu_mmio->idx = idx;
++    gpu_mmio->phys_shadow_reg = phys_addr;
++    gpu_mmio->virt_shadow_reg = virt_addr;
++    gpu_mmio->shadow_reg_size = GPU_MMIO_SIZE;
++    INIT_LIST_HEAD(&gpu_mmio->commands_list);
++    list_add_tail(&gpu_mmio->list, &shadow_gpu_mmio_list);
++    spin_unlock(&shadow_lock);
++
++    return gpu_mmio;
++}
++
++int shadow_free_handle(uint64_t context_handle)
++{
++    struct shadow_gpu_mmio *gpu_mmio = NULL, *tmp = NULL;
++    struct command_regs *command_regs = NULL, *command_tmp = NULL;
++    int idx;
++
++    spin_lock(&shadow_lock);
++    list_for_each_entry_safe(gpu_mmio, tmp, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->context_handle == context_handle)
++        {
++            list_del(&gpu_mmio->list);
++            list_for_each_entry_safe(command_regs, command_tmp,
++                                     &gpu_mmio->commands_list, list)
++            {
++                list_del(&command_regs->list);
++                idx = command_regs->idx;
++                global_command_regs_in_use[idx] = 0;
++                memset(&global_command_regs[idx], 0,
++                       sizeof(global_command_regs[idx]));
++            }
++
++            idx = gpu_mmio->idx;
++            shadow_region_in_use[idx] = 0;
++            memset(&shadow_gpu_mmio_array[idx], 0,
++                   sizeof(shadow_gpu_mmio_array[idx]));
++            spin_unlock(&shadow_lock);
++            return idx;
++        }
++    }
++
++    spin_unlock(&shadow_lock);
++    return -1;
++}
++
++uintptr_t shadow_get_mmio(uint32_t pid)
++{
++    struct shadow_gpu_mmio *gpu_mmio;
++    uintptr_t virt_addr = 0U;
++
++    spin_lock(&shadow_lock);
++    list_for_each_entry(gpu_mmio, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->pid == pid || gpu_mmio->ppid == pid) {
++            virt_addr = gpu_mmio->virt_shadow_reg;
++            break;
++        }
++    }
++    spin_unlock(&shadow_lock);
++    return virt_addr;
++}
++
++static struct shadow_gpu_mmio *shadow_find_gpu_mmio_locked(uint32_t pid)
++{
++    struct shadow_gpu_mmio *gpu_mmio;
++
++    list_for_each_entry(gpu_mmio, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->pid == pid || gpu_mmio->ppid == pid)
++            return gpu_mmio;
++    }
++
++    return NULL;
++}
++
++void shadow_log_mmio(uint32_t pid, int cmd_type, uint64_t cmd_val, int reg_idx)
++{
++    int reg_type = reg_idx;
++
++    spin_lock(&shadow_lock);
++    if (cmd_type == COMMAND_GPU)
++    {
++        record_gpu_command_regs(pid, cmd_val);
++    }
++    else if (cmd_type == COMMAND_JS)
++    {
++        record_js_command_regs(pid, cmd_val, reg_idx);
++    }
++    else if (cmd_type == COMMAND_AS)
++    {
++        record_as_command_regs(pid, cmd_val, reg_idx);
++    }
++    else if (cmd_type == COMMAND_GPU_IRQ)
++    {
++        record_gpu_irq_command_regs(pid, cmd_val);
++    }
++    else if (cmd_type == COMMAND_JS_IRQ)
++    {
++        if (!gpu_reset_in_progress) {
++            uint32_t js_status = read_reg(GPU_MMIO_BASE,
++                                          JOB_CONTROL_REG(JOB_IRQ_STATUS));
++            uint32_t safe_clear = (uint32_t)cmd_val & js_status;
++            if (safe_clear)
++                write_reg(GPU_MMIO_BASE, JOB_CONTROL_REG(JOB_IRQ_CLEAR),
++                          safe_clear);
++        }
++        spin_unlock(&shadow_lock);
++        return;
++    }
++    else if (cmd_type == COMMAND_AS_IRQ)
++    {
++        record_as_irq_command_regs(pid, cmd_val);
++    }
++    else if (cmd_type == COMMAND_PWRON)
++    {
++        record_pwron_command_regs(pid, cmd_val, reg_type);
++    }
++    else if (cmd_type == COMMAND_PWROFF)
++    {
++        record_pwroff_command_regs(pid, cmd_val, reg_type);
++    }
++    else
++    {
++        ERROR("Unknown command type\n");
++    }
++
++    if (cmd_type == COMMAND_GPU &&
++        (cmd_val == GPU_COMMAND_SOFT_RESET ||
++         cmd_val == GPU_COMMAND_HARD_RESET))
++        gpu_reset_in_progress = 1;
++
++    if (cmd_type == COMMAND_GPU_IRQ && (cmd_val & RESET_COMPLETED))
++        gpu_reset_in_progress = 0;
++
++    if ((cmd_type == COMMAND_JS && cmd_val == JS_COMMAND_START) ||
++        (cmd_type == COMMAND_AS) ||
++        (cmd_type == COMMAND_GPU) ||
++        (cmd_type == COMMAND_PWRON || cmd_type == COMMAND_PWROFF) ||
++        (cmd_type == COMMAND_GPU_IRQ || cmd_type == COMMAND_AS_IRQ))
++    {
++        replay_command_regs(pid);
++        if (!gpu_reset_in_progress)
++            copy_status_regs(pid);
++    }
++    spin_unlock(&shadow_lock);
++}
++
++void shadow_log_as_full(uint32_t pid, uint32_t as_idx, uint32_t cmd_val,
++                        uint64_t transtab, uint64_t memattr,
++                        uint64_t lockaddr, uint64_t transcfg)
++{
++    uintptr_t real_reg = GPU_MMIO_BASE;
++    struct shadow_gpu_mmio *gpu_mmio;
++
++    spin_lock(&shadow_lock);
++
++    gpu_mmio = shadow_find_gpu_mmio_locked(pid);
++    if (!gpu_mmio)
++    {
++        spin_unlock(&shadow_lock);
++        ERROR("[shadow_log_as_full] Failed to find shadow region for PID: %u\n",
++              pid);
++        return;
++    }
++
++    if (shadow_has_pending_commands(pid))
++        replay_command_regs(pid);
++
++    if (as_idx < (sizeof(gpu_mmio->as_transtab_cache) /
++                  sizeof(gpu_mmio->as_transtab_cache[0])))
++        gpu_mmio->as_transtab_cache[as_idx] = transtab;
++
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSTAB_LO)),
++              transtab);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSTAB_HI)),
++              transtab >> 32);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_MEMATTR_LO)),
++              memattr);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_MEMATTR_HI)),
++              memattr >> 32);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_LOCKADDR_LO)),
++              lockaddr);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_LOCKADDR_HI)),
++              lockaddr >> 32);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSCFG_LO)),
++              transcfg);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSCFG_HI)),
++              transcfg >> 32);
++    write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_COMMAND)),
++              cmd_val);
++
++    spin_unlock(&shadow_lock);
++}
++
++void shadow_enable_interrupt(uint32_t pid)
++{
++    uint32_t gpu_irq_mask;
++    uint32_t job_irq_mask;
++    uint32_t mmu_irq_mask;
++    uintptr_t shadow_reg, real_reg;
++    int i, n_active;
++
++    spin_lock(&shadow_lock);
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    real_reg = GPU_MMIO_BASE;
++
++    n_active = 0;
++    for (i = 0; i < SHADOW_GPU_MMIO_MAX; i++)
++        if (shadow_region_in_use[i])
++            n_active++;
++
++    if (!shadow_reg)
++    {
++        if (n_active == 0) {
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_CLEAR), GPU_IRQ_REG_ALL);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_CLEAR), 0xFFFFFFFF);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_CLEAR), 0xFFFFFFFF);
++        }
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), GPU_IRQ_REG_ALL);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_MASK), 0xFFFFFFFF);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), 0xFFFFFFFF);
++    }
++    else
++    {
++        gpu_irq_mask = read_reg(shadow_reg, GPU_CONTROL_REG(GPU_IRQ_MASK));
++        job_irq_mask = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_IRQ_MASK));
++        mmu_irq_mask = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_IRQ_MASK));
++
++        assert(gpu_irq_mask == GPU_IRQ_REG_ALL);
++        assert(job_irq_mask == 0xFFFFFFFF);
++        assert(mmu_irq_mask == 0xFFFFFFFF);
++
++        if (n_active <= 1) {
++            uint32_t gpu_irq_clear = read_reg(shadow_reg,
++                                              GPU_CONTROL_REG(GPU_IRQ_CLEAR));
++            uint32_t job_irq_clear = read_reg(shadow_reg,
++                                              JOB_CONTROL_REG(JOB_IRQ_CLEAR));
++            uint32_t mmu_irq_clear = read_reg(shadow_reg,
++                                              MMU_CONTROL_REG(MMU_IRQ_CLEAR));
++            assert(gpu_irq_clear == GPU_IRQ_REG_ALL);
++            assert(job_irq_clear == 0xFFFFFFFF);
++            assert(mmu_irq_clear == 0xFFFFFFFF);
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_CLEAR), gpu_irq_clear);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_CLEAR), job_irq_clear);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_CLEAR), mmu_irq_clear);
++        }
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), gpu_irq_mask);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_MASK), job_irq_mask);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), mmu_irq_mask);
++    }
++    spin_unlock(&shadow_lock);
++}
++
++void shadow_disable_interrupt(uint32_t pid)
++{
++    uintptr_t shadow_reg, real_reg;
++    int i, n_active;
++
++    spin_lock(&shadow_lock);
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    real_reg = GPU_MMIO_BASE;
++
++    n_active = 0;
++    for (i = 0; i < SHADOW_GPU_MMIO_MAX; i++)
++        if (shadow_region_in_use[i])
++            n_active++;
++
++    if (!shadow_reg)
++    {
++        if (n_active == 0) {
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), 0);
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_CLEAR), GPU_IRQ_REG_ALL);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_MASK), 0);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_CLEAR), 0xFFFFFFFF);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), 0);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_CLEAR), 0xFFFFFFFF);
++        }
++    }
++    else
++    {
++        if (n_active <= 1) {
++            uint32_t gpu_irq_mask = read_reg(shadow_reg,
++                                             GPU_CONTROL_REG(GPU_IRQ_MASK));
++            uint32_t gpu_irq_clear = read_reg(shadow_reg,
++                                              GPU_CONTROL_REG(GPU_IRQ_CLEAR));
++            uint32_t job_irq_mask = read_reg(shadow_reg,
++                                             JOB_CONTROL_REG(JOB_IRQ_MASK));
++            uint32_t job_irq_clear = read_reg(shadow_reg,
++                                              JOB_CONTROL_REG(JOB_IRQ_CLEAR));
++            uint32_t mmu_irq_mask = read_reg(shadow_reg,
++                                             MMU_CONTROL_REG(MMU_IRQ_MASK));
++            uint32_t mmu_irq_clear = read_reg(shadow_reg,
++                                              MMU_CONTROL_REG(MMU_IRQ_CLEAR));
++
++            assert(gpu_irq_mask == 0);
++            assert(gpu_irq_clear == GPU_IRQ_REG_ALL);
++            assert(job_irq_mask == 0);
++            assert(job_irq_clear == 0xFFFFFFFF);
++            assert(mmu_irq_mask == 0);
++            assert(mmu_irq_clear == 0xFFFFFFFF);
++
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), gpu_irq_mask);
++            write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_CLEAR), gpu_irq_clear);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_MASK), job_irq_mask);
++            write_reg(real_reg, JOB_CONTROL_REG(JOB_IRQ_CLEAR), job_irq_clear);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), mmu_irq_mask);
++            write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_CLEAR), mmu_irq_clear);
++        }
++    }
++    spin_unlock(&shadow_lock);
++}
++
++int shadow_clear_replay_metadata(uint32_t pid)
++{
++    struct shadow_gpu_mmio *gpu_mmio = NULL, *tmp = NULL;
++    struct command_regs *cmd = NULL, *cmd_tmp = NULL;
++    uintptr_t real_reg = GPU_MMIO_BASE;
++    int idx;
++
++    spin_lock(&shadow_lock);
++    list_for_each_entry_safe(gpu_mmio, tmp, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->pid != pid && gpu_mmio->ppid != pid)
++            continue;
++
++        list_for_each_entry_safe(cmd, cmd_tmp, &gpu_mmio->commands_list, list)
++        {
++            list_del(&cmd->list);
++            idx = cmd->idx;
++            global_command_regs_in_use[idx] = 0;
++            memset(&global_command_regs[idx], 0, sizeof(global_command_regs[idx]));
++        }
++
++        mmio_memcpy((uint32_t *)gpu_mmio->phys_shadow_reg,
++                    (uint32_t *)real_reg, GPU_MMIO_SIZE);
++        spin_unlock(&shadow_lock);
++        return 0;
++    }
++
++    spin_unlock(&shadow_lock);
++    return -1;
++}
++
++uint64_t shadow_get_addr_lock_tag(uint32_t pid)
++{
++    struct shadow_gpu_mmio *gpu_mmio;
++    uint64_t tag = 0;
++    int as_idx;
++
++    spin_lock(&shadow_lock);
++    gpu_mmio = shadow_find_gpu_mmio_locked(pid);
++    if (!gpu_mmio) {
++        spin_unlock(&shadow_lock);
++        return 0;
++    }
++
++    for (as_idx = 0;
++         as_idx < (sizeof(gpu_mmio->as_transtab_cache) /
++                   sizeof(gpu_mmio->as_transtab_cache[0]));
++         as_idx++) {
++        uint64_t transtab = gpu_mmio->as_transtab_cache[as_idx];
++
++        if (transtab != 0) {
++            tag = transtab;
++            break;
++        }
++    }
++
++    spin_unlock(&shadow_lock);
++    return tag;
++}
+diff --git a/bl31/shadow_util.c b/bl31/shadow_util.c
+new file mode 100644
+index 0000000..80bafba
+--- /dev/null
++++ b/bl31/shadow_util.c
+@@ -0,0 +1,699 @@
++#include <bl31/shadow_util.h>
++
++
++#define MAX_SIZEOF_COMMAND_REGS MAX_VAL(sizeof(struct js_command_regs), sizeof(struct as_command_regs))
++
++
++extern struct list_head shadow_gpu_mmio_list;
++
++uint8_t global_command_regs[COMMAND_REGS_MAX][MAX_SIZEOF_COMMAND_REGS];
++uint8_t global_command_regs_in_use[COMMAND_REGS_MAX];
++
++uint32_t blacklist_registers[] = {
++    GPU_CONTROL_REG(GPU_COMMAND),
++    GPU_CONTROL_REG(GPU_IRQ_RAWSTAT),
++    GPU_CONTROL_REG(GPU_IRQ_CLEAR),
++    GPU_CONTROL_REG(GPU_IRQ_MASK),
++    GPU_CONTROL_REG(JM_CONFIG),
++    GPU_CONTROL_REG(SHADER_CONFIG),
++    GPU_CONTROL_REG(TILER_CONFIG),
++    GPU_CONTROL_REG(L2_MMU_CONFIG),
++    GPU_CONTROL_REG(COHERENCY_ENABLE),
++    GPU_CONTROL_REG(GPU_STATUS),
++    GPU_CONTROL_REG(GPU_IRQ_STATUS),
++};
++
++uint32_t status_registers[] = {
++    GPU_CONTROL_REG(TILER_READY_LO),
++    GPU_CONTROL_REG(TILER_READY_HI),
++    GPU_CONTROL_REG(TILER_PWRTRANS_LO),
++    GPU_CONTROL_REG(TILER_PWRTRANS_HI),
++    GPU_CONTROL_REG(SHADER_READY_LO),
++    GPU_CONTROL_REG(SHADER_READY_HI),
++    GPU_CONTROL_REG(SHADER_PWRTRANS_LO),
++    GPU_CONTROL_REG(SHADER_PWRTRANS_HI),
++    GPU_CONTROL_REG(L2_READY_LO),
++    GPU_CONTROL_REG(L2_READY_HI),
++    GPU_CONTROL_REG(L2_PWRTRANS_LO),
++    GPU_CONTROL_REG(L2_PWRTRANS_HI),
++    GPU_CONTROL_REG(STACK_READY_LO),
++    GPU_CONTROL_REG(STACK_READY_HI),
++    GPU_CONTROL_REG(STACK_PWRTRANS_LO),
++    GPU_CONTROL_REG(STACK_PWRTRANS_HI),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_HEAD_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_HEAD_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_HEAD_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_HEAD_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_HEAD_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_HEAD_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_TAIL_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_TAIL_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_TAIL_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_TAIL_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_TAIL_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_TAIL_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_AFFINITY_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_AFFINITY_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_AFFINITY_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_AFFINITY_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_AFFINITY_LO)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_AFFINITY_HI)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_CONFIG)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_CONFIG)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_CONFIG)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(0, JS_STATUS)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(1, JS_STATUS)),
++    JOB_CONTROL_REG(JOB_SLOT_REG(2, JS_STATUS)),
++    JOB_CONTROL_REG(JOB_IRQ_RAWSTAT),
++    JOB_CONTROL_REG(JOB_IRQ_JS_STATE),
++    MMU_CONTROL_REG(MMU_IRQ_RAWSTAT),
++};
++
++
++int get_aval_idx(uint8_t *in_use_array, int array_size)
++{
++    int i;
++
++    for (i = 0; i < array_size; i++)
++    {
++        if (!in_use_array[i])
++        {
++            in_use_array[i] = 1;
++            return i;
++        }
++    }
++
++    return -1;
++}
++
++uintptr_t shadow_get_reg_by_pid(uint32_t pid, int is_physical)
++{
++    struct shadow_gpu_mmio *gpu_mmio = NULL, *tmp = NULL;
++
++    list_for_each_entry_safe(gpu_mmio, tmp, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->pid == pid || gpu_mmio->ppid == pid)
++        {
++            if (is_physical)
++                return gpu_mmio->phys_shadow_reg;
++            else
++                return gpu_mmio->virt_shadow_reg;
++        }
++    }
++
++    return 0;
++}
++
++static struct list_head *get_commands_list_by_pid(uint32_t pid)
++{
++    struct shadow_gpu_mmio *gpu_mmio = NULL, *tmp = NULL;
++
++    list_for_each_entry_safe(gpu_mmio, tmp, &shadow_gpu_mmio_list, list)
++    {
++        if (gpu_mmio->pid == pid || gpu_mmio->ppid == pid)
++        {
++            return &gpu_mmio->commands_list;
++        }
++    }
++
++    return NULL;
++}
++
++int shadow_has_pending_commands(uint32_t pid)
++{
++    struct list_head *commands_list = get_commands_list_by_pid(pid);
++
++    if (!commands_list)
++        return 0;
++
++    return !list_empty(commands_list);
++}
++
++void record_gpu_command_regs(uint32_t pid, uint32_t cmd_val)
++{
++    struct gpu_command_regs *gpu_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_gpu_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    gpu_regs = (struct gpu_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_gpu_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    gpu_regs->header.idx = idx;
++    gpu_regs->header.type = COMMAND_GPU;
++    gpu_regs->header.cmd_val = cmd_val;
++
++    if (cmd_val == GPU_COMMAND_SOFT_RESET)
++    {
++        gpu_regs->gpu_irq_mask = RESET_COMPLETED;
++    }
++    else
++    {
++        gpu_regs->gpu_irq_mask = read_reg(shadow_reg, GPU_CONTROL_REG(GPU_IRQ_MASK));
++    }
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&gpu_regs->header.list, commands_list);
++}
++
++void record_js_command_regs(uint32_t pid, uint32_t cmd_val, int js_idx)
++{
++    struct js_command_regs *js_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_js_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    js_regs = (struct js_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_js_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    js_regs->header.idx = idx;
++    js_regs->header.type = COMMAND_JS;
++    js_regs->header.cmd_val = cmd_val;
++
++    js_regs->job_irq_mask = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JOB_IRQ_MASK)));
++    js_regs->js_idx = js_idx;
++    js_regs->js_affinity = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_AFFINITY_NEXT_HI)));
++    js_regs->js_affinity = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_AFFINITY_NEXT_LO))) | js_regs->js_affinity << 32;
++    js_regs->js_head = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_HEAD_NEXT_HI)));
++    js_regs->js_head = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_HEAD_NEXT_LO))) | js_regs->js_head << 32;
++    js_regs->js_config = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_CONFIG_NEXT)));
++    js_regs->js_xaffinity = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_XAFFINITY_NEXT)));
++    js_regs->js_flush_id = read_reg(shadow_reg, JOB_CONTROL_REG(JOB_SLOT_REG(js_idx, JS_FLUSH_ID_NEXT)));
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&js_regs->header.list, commands_list);
++}
++
++static void replay_command(uint32_t pid, struct command_regs *command_regs);
++
++void record_as_command_regs(uint32_t pid, uint32_t cmd_val, int as_idx)
++{
++    struct as_command_regs *as_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_as_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    as_regs = (struct as_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_as_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    as_regs->header.idx = idx;
++    as_regs->header.type = COMMAND_AS;
++    as_regs->header.cmd_val = cmd_val;
++
++    as_regs->mmu_irq_mask = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_IRQ_MASK));
++    as_regs->as_idx = as_idx;
++    as_regs->as_transtab = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSTAB_HI)));
++    as_regs->as_transtab = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSTAB_LO))) | as_regs->as_transtab << 32;
++    as_regs->as_memattr = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_MEMATTR_HI)));
++    as_regs->as_memattr = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_MEMATTR_LO))) | as_regs->as_memattr << 32;
++    as_regs->as_lockaddr = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_LOCKADDR_HI)));
++    as_regs->as_lockaddr = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_LOCKADDR_LO))) | as_regs->as_lockaddr << 32;
++    as_regs->as_transcfg = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSCFG_HI)));
++    as_regs->as_transcfg = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_AS_REG(as_idx, AS_TRANSCFG_LO))) | as_regs->as_transcfg << 32;
++
++    if (as_regs->as_transtab == 0x0)
++    {
++        replay_command(pid, (struct command_regs *)as_regs);
++
++        global_command_regs_in_use[idx] = 0;
++        memset(&global_command_regs[idx], 0, sizeof(global_command_regs[idx]));
++        return;
++    }
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&as_regs->header.list, commands_list);
++}
++
++void record_gpu_irq_command_regs(uint32_t pid, uint32_t cmd_val)
++{
++    struct gpu_irq_command_regs *gpu_irq_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_gpu_irq_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++
++    gpu_irq_regs = (struct gpu_irq_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_gpu_irq_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++
++    gpu_irq_regs->header.idx = idx;
++    gpu_irq_regs->header.type = COMMAND_GPU_IRQ;
++    gpu_irq_regs->header.cmd_val = cmd_val;
++
++    gpu_irq_regs->gpu_irq_mask = read_reg(shadow_reg, GPU_CONTROL_REG(GPU_IRQ_MASK));
++
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++
++    list_add_tail(&gpu_irq_regs->header.list, commands_list);
++}
++
++void record_js_irq_command_regs(uint32_t pid, uint32_t cmd_val)
++{
++    struct js_irq_command_regs *js_irq_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_js_irq_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    js_irq_regs = (struct js_irq_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_js_irq_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    js_irq_regs->header.idx = idx;
++    js_irq_regs->header.type = COMMAND_JS_IRQ;
++    js_irq_regs->header.cmd_val = cmd_val;
++
++    js_irq_regs->job_irq_mask = read_reg(shadow_reg, GPU_CONTROL_REG(JOB_IRQ_MASK));
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&js_irq_regs->header.list, commands_list);
++}
++
++void record_as_irq_command_regs(uint32_t pid, uint32_t cmd_val)
++{
++    struct as_irq_command_regs *as_irq_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_as_irq_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    as_irq_regs = (struct as_irq_command_regs *)&global_command_regs[idx];
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_as_irq_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    as_irq_regs->header.idx = idx;
++    as_irq_regs->header.type = COMMAND_AS_IRQ;
++    as_irq_regs->header.cmd_val = cmd_val;
++
++    as_irq_regs->mmu_irq_mask = read_reg(shadow_reg, MMU_CONTROL_REG(MMU_IRQ_MASK));
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&as_irq_regs->header.list, commands_list);
++}
++
++void record_pwron_command_regs(uint32_t pid, uint64_t cmd_val, int pwr_type)
++{
++    struct pwron_command_regs *pwron_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_pwron_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    pwron_regs = (struct pwron_command_regs *)&global_command_regs[idx];
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_pwron_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    pwron_regs->header.idx = idx;
++    pwron_regs->header.type = COMMAND_PWRON;
++    pwron_regs->header.cmd_val = cmd_val;
++
++    pwron_regs->pwr_type = pwr_type;
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&pwron_regs->header.list, commands_list);
++}
++
++void record_pwroff_command_regs(uint32_t pid, uint64_t cmd_val, int pwr_type)
++{
++    struct pwroff_command_regs *pwroff_regs;
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    int idx;
++
++    idx = get_aval_idx(global_command_regs_in_use, COMMAND_REGS_MAX);
++    if (idx < 0)
++    {
++        ERROR("[record_pwroff_command_regs] Failed to get available command registers\n");
++        return;
++    }
++
++    pwroff_regs = (struct pwroff_command_regs *)&global_command_regs[idx];
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[record_pwroff_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    pwroff_regs->header.idx = idx;
++    pwroff_regs->header.type = COMMAND_PWROFF;
++    pwroff_regs->header.cmd_val = cmd_val;
++
++    pwroff_regs->pwr_type = pwr_type;
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_add_tail(&pwroff_regs->header.list, commands_list);
++}
++
++static void replay_command(uint32_t pid, struct command_regs *command_regs)
++{
++    uintptr_t real_reg = GPU_MMIO_BASE;
++    uintptr_t shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[replay_command] Failed to get shadow register base\n");
++        return;
++    }
++
++    if (command_regs->type == COMMAND_GPU)
++    {
++        struct gpu_command_regs *tmp_gpu_regs = container_of(command_regs, struct gpu_command_regs, header);
++        uint32_t gpu_irq_status __unused;
++
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), tmp_gpu_regs->gpu_irq_mask);
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_COMMAND), tmp_gpu_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_JS)
++    {
++        struct js_command_regs *tmp_js_regs = container_of(command_regs, struct js_command_regs, header);
++
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JOB_IRQ_MASK)), tmp_js_regs->job_irq_mask);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_HEAD_NEXT_HI)), tmp_js_regs->js_head >> 32);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_HEAD_NEXT_LO)), tmp_js_regs->js_head);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_AFFINITY_NEXT_HI)), tmp_js_regs->js_affinity >> 32);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_AFFINITY_NEXT_LO)), tmp_js_regs->js_affinity);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_CONFIG_NEXT)), tmp_js_regs->js_config);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_XAFFINITY_NEXT)), tmp_js_regs->js_xaffinity);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_FLUSH_ID_NEXT)), tmp_js_regs->js_flush_id);
++        write_reg(real_reg, JOB_CONTROL_REG(JOB_SLOT_REG(tmp_js_regs->js_idx, JS_COMMAND_NEXT)), tmp_js_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_AS)
++    {
++        struct as_command_regs *tmp_as_regs = container_of(command_regs, struct as_command_regs, header);
++
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), tmp_as_regs->mmu_irq_mask);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_TRANSTAB_LO)), tmp_as_regs->as_transtab);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_TRANSTAB_HI)), tmp_as_regs->as_transtab >> 32);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_MEMATTR_LO)), tmp_as_regs->as_memattr);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_MEMATTR_HI)), tmp_as_regs->as_memattr >> 32);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_LOCKADDR_LO)), tmp_as_regs->as_lockaddr);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_LOCKADDR_HI)), tmp_as_regs->as_lockaddr >> 32);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_TRANSCFG_LO)), tmp_as_regs->as_transcfg);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_TRANSCFG_HI)), tmp_as_regs->as_transcfg >> 32);
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_AS_REG(tmp_as_regs->as_idx, AS_COMMAND)), tmp_as_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_GPU_IRQ)
++    {
++        struct gpu_irq_command_regs *tmp_gpu_irq_regs = container_of(command_regs, struct gpu_irq_command_regs, header);
++
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_MASK), tmp_gpu_irq_regs->gpu_irq_mask);
++        write_reg(real_reg, GPU_CONTROL_REG(GPU_IRQ_CLEAR), tmp_gpu_irq_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_JS_IRQ)
++    {
++        struct js_irq_command_regs *tmp_js_irq_regs = container_of(command_regs, struct js_irq_command_regs, header);
++
++        write_reg(real_reg, GPU_CONTROL_REG(JOB_IRQ_MASK), tmp_js_irq_regs->job_irq_mask);
++        write_reg(real_reg, GPU_CONTROL_REG(JOB_IRQ_CLEAR), tmp_js_irq_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_AS_IRQ)
++    {
++        struct as_irq_command_regs *tmp_as_irq_regs = container_of(command_regs, struct as_irq_command_regs, header);
++
++        write_reg(real_reg, MMU_CONTROL_REG(MMU_IRQ_MASK), tmp_as_irq_regs->mmu_irq_mask);
++        write_reg(real_reg, GPU_CONTROL_REG(MMU_IRQ_CLEAR), tmp_as_irq_regs->header.cmd_val);
++    }
++    else if (command_regs->type == COMMAND_PWRON)
++    {
++        uint32_t gpu_irq_status __unused;
++        struct pwron_command_regs *tmp_pwron_regs = container_of(command_regs, struct pwron_command_regs, header);
++
++        switch (tmp_pwron_regs->pwr_type)
++        {
++        case POWER_SHADER:
++            write_reg(real_reg, GPU_CONTROL_REG(SHADER_PWRON_HI), tmp_pwron_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(SHADER_PWRON_LO), tmp_pwron_regs->header.cmd_val);
++
++            break;
++
++        case POWER_TILER:
++            write_reg(real_reg, GPU_CONTROL_REG(TILER_PWRON_HI), tmp_pwron_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(TILER_PWRON_LO), tmp_pwron_regs->header.cmd_val);
++
++            break;
++
++        case POWER_L2:
++            write_reg(real_reg, GPU_CONTROL_REG(L2_PWRON_HI), tmp_pwron_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(L2_PWRON_LO), tmp_pwron_regs->header.cmd_val);
++
++            break;
++
++        case POWER_STACK:
++            write_reg(real_reg, GPU_CONTROL_REG(STACK_PWRON_HI), tmp_pwron_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(STACK_PWRON_LO), tmp_pwron_regs->header.cmd_val);
++
++            break;
++
++        default:
++            break;
++        }
++    }
++    else if (command_regs->type == COMMAND_PWROFF)
++    {
++        struct pwroff_command_regs *tmp_pwroff_regs = container_of(command_regs, struct pwroff_command_regs, header);
++
++        switch (tmp_pwroff_regs->pwr_type)
++        {
++        case POWER_SHADER:
++            write_reg(real_reg, GPU_CONTROL_REG(SHADER_PWROFF_HI), tmp_pwroff_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(SHADER_PWROFF_LO), tmp_pwroff_regs->header.cmd_val);
++
++            break;
++
++        case POWER_TILER:
++            write_reg(real_reg, GPU_CONTROL_REG(TILER_PWROFF_HI), tmp_pwroff_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(TILER_PWROFF_LO), tmp_pwroff_regs->header.cmd_val);
++
++            break;
++
++        case POWER_L2:
++            write_reg(real_reg, GPU_CONTROL_REG(L2_PWROFF_HI), tmp_pwroff_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(L2_PWROFF_LO), tmp_pwroff_regs->header.cmd_val);
++
++            break;
++
++        case POWER_STACK:
++            write_reg(real_reg, GPU_CONTROL_REG(STACK_PWROFF_HI), tmp_pwroff_regs->header.cmd_val >> 32);
++            write_reg(real_reg, GPU_CONTROL_REG(STACK_PWROFF_LO), tmp_pwroff_regs->header.cmd_val);
++
++            break;
++
++        default:
++            break;
++        }
++    }
++}
++
++void replay_command_regs(uint32_t pid)
++{
++    uintptr_t shadow_reg;
++    struct list_head *commands_list;
++    struct command_regs *command_regs = NULL, *tmp = NULL;
++    int idx = -1;
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[replay_command_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    commands_list = get_commands_list_by_pid(pid);
++    if (!commands_list)
++    {
++        ERROR("[PID: %d] Failed to get commands list\n", pid);
++        return;
++    }
++
++    list_for_each_entry_safe(command_regs, tmp, commands_list, list)
++    {
++        replay_command(pid, command_regs);
++    }
++
++    list_for_each_entry_safe(command_regs, tmp, commands_list, list)
++    {
++        list_del(&command_regs->list);
++
++        idx = command_regs->idx;
++        global_command_regs_in_use[idx] = 0;
++        memset(&global_command_regs[idx], 0, sizeof(global_command_regs[idx]));
++    }
++}
++
++void copy_status_regs(uint32_t pid)
++{
++    uintptr_t shadow_reg;
++
++    shadow_reg = shadow_get_reg_by_pid(pid, 1);
++    if (!shadow_reg)
++    {
++        ERROR("[copy_status_regs] Failed to get shadow register base\n");
++        return;
++    }
++
++    for (int i = 0; i < sizeof(status_registers) / sizeof(uint32_t); i++)
++    {
++        write_reg(shadow_reg, status_registers[i],
++                  read_reg(GPU_MMIO_BASE, status_registers[i]));
++    }
++}
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
+diff --git a/bl31/signature_util.c b/bl31/signature_util.c
+new file mode 100644
+index 0000000..09de5e3
+--- /dev/null
++++ b/bl31/signature_util.c
+@@ -0,0 +1,189 @@
++#include <common/debug.h>
++#include <bl31/signature_util.h>
++#include <lib/spinlock.h>
++#include <string.h>
++
++struct gpu_ctx_info gpu_ctx[MAX_CTX];
++static spinlock_t sig_lock;
++static uint32_t sig_store_count;
++static uint32_t sig_admit_count;
++static uint32_t sig_retry_count;
++static uint32_t sig_companion_count;
++static uint32_t sig_deny_count;
++static uint32_t sig_max_depth;
++
++struct gpu_ctx_info *map_gpu_ctx_info(uint32_t pid, uint64_t ctx_addr)
++{
++    spin_lock(&sig_lock);
++    for (int i = 0; i < MAX_CTX; i++)
++    {
++        if (gpu_ctx[i].ctx_addr == 0)
++        {
++            for (int j = 0; j < MAX_JOB; j++)
++            {
++                gpu_ctx[i].job_list[j].jc_addr = 0;
++                memset(gpu_ctx[i].job_list[j].sig, 0, SIZE_OF_HMAC);
++            }
++            gpu_ctx[i].pid = pid;
++            gpu_ctx[i].ctx_addr = ctx_addr;
++            gpu_ctx[i].last_allowed_token = 0;
++            gpu_ctx[i].job_head = 0;
++            gpu_ctx[i].job_tail = 0;
++
++            spin_unlock(&sig_lock);
++            return &gpu_ctx[i];
++        }
++    }
++
++    spin_unlock(&sig_lock);
++    NOTICE("map_ctx: pid %d FAILED — gpu_ctx table full\n", pid);
++    return NULL;
++}
++
++int unmap_gpu_ctx_info(uint32_t pid)
++{
++    spin_lock(&sig_lock);
++    for (int i = 0; i < MAX_CTX; i++)
++    {
++        if (gpu_ctx[i].pid == pid)
++        {
++            gpu_ctx[i].pid = 0;
++            gpu_ctx[i].ctx_addr = 0;
++            gpu_ctx[i].last_allowed_token = 0;
++            gpu_ctx[i].job_head = 0;
++            gpu_ctx[i].job_tail = 0;
++            for (int j = 0; j < MAX_JOB; j++)
++            {
++                gpu_ctx[i].job_list[j].jc_addr = 0;
++                memset(gpu_ctx[i].job_list[j].sig, 0, SIZE_OF_HMAC);
++            }
++
++            spin_unlock(&sig_lock);
++            return 1;
++        }
++    }
++
++    spin_unlock(&sig_lock);
++    return 0;
++}
++
++static struct gpu_ctx_info *get_gpu_ctx_info(uint32_t pid)
++{
++    for (int i = 0; i < MAX_CTX; i++)
++    {
++        if (gpu_ctx[i].pid == pid)
++        {
++            return &gpu_ctx[i];
++        }
++    }
++
++    return NULL;
++}
++
++void store_signature(uint32_t pid, uint64_t jc, const uint8_t *sig, uint32_t sig_len)
++{
++    uint32_t copy_len;
++    struct gpu_ctx_info *ctx;
++
++    spin_lock(&sig_lock);
++    ctx = get_gpu_ctx_info(pid);
++    if (ctx == NULL)
++    {
++        spin_unlock(&sig_lock);
++        NOTICE("store_sig: No GPU context for pid %d\n", pid);
++        return;
++    }
++
++    if (ctx->job_tail - ctx->job_head >= (uint32_t)MAX_JOB)
++    {
++        spin_unlock(&sig_lock);
++        NOTICE("store_sig: pid %d job_list FULL (head=%u tail=%u)\n",
++               pid, ctx->job_head, ctx->job_tail);
++        return;
++    }
++
++    copy_len = (sig_len > SIZE_OF_HMAC) ? SIZE_OF_HMAC : sig_len;
++
++    {
++        uint32_t idx = ctx->job_tail % MAX_JOB;
++        uint32_t queued = (ctx->job_tail - ctx->job_head) + 1U;
++        ctx->job_list[idx].jc_addr = jc;
++        memcpy(ctx->job_list[idx].sig, sig, copy_len);
++        sig_store_count++;
++        if (queued > sig_max_depth)
++            sig_max_depth = queued;
++        ctx->job_tail++;
++    }
++
++    spin_unlock(&sig_lock);
++}
++
++int check_signature(uint32_t pid, uint64_t job_token)
++{
++    struct gpu_ctx_info *ctx;
++    int ret;
++
++
++    spin_lock(&sig_lock);
++    ctx = get_gpu_ctx_info(pid);
++
++    if (ctx == NULL) {
++        spin_unlock(&sig_lock);
++        return 1;
++    }
++
++    if (job_token != 0 && ctx->last_allowed_token == job_token) {
++        sig_retry_count++;
++        spin_unlock(&sig_lock);
++        return 1;
++    }
++
++    ret = 0;
++    if (ctx->job_tail != ctx->job_head) {
++        uint32_t idx = ctx->job_head % MAX_JOB;
++        ctx->job_list[idx].jc_addr = 0;
++        memset(ctx->job_list[idx].sig, 0, SIZE_OF_HMAC);
++        ctx->job_head++;
++        ctx->last_allowed_token = job_token;
++        sig_admit_count++;
++        ret = 1;
++    }
++
++    if (!ret && ctx->last_allowed_token != 0) {
++        ctx->last_allowed_token = job_token;
++        sig_companion_count++;
++        ret = 1;
++    }
++
++    if (!ret)
++        sig_deny_count++;
++    spin_unlock(&sig_lock);
++
++    if (!ret)
++        NOTICE("check_sig: pid %d token 0x%lx DENIED (no stored signature)\n",
++               pid, (unsigned long)job_token);
++    return ret;
++}
++
++uint64_t signature_query_state(uint32_t field)
++{
++    uint64_t ret = 0U;
++
++    spin_lock(&sig_lock);
++    switch (field) {
++    case 0U:
++        ret = ((uint64_t)sig_admit_count << 32) | (uint64_t)sig_store_count;
++        break;
++    case 1U:
++        ret = ((uint64_t)sig_companion_count << 32) | (uint64_t)sig_retry_count;
++        break;
++    case 2U:
++        ret = ((uint64_t)sig_max_depth << 32) | (uint64_t)sig_deny_count;
++        break;
++    default:
++        break;
++    }
++    spin_unlock(&sig_lock);
++
++    return ret;
++}
+diff --git a/include/bl31/atom_sched.h b/include/bl31/atom_sched.h
+new file mode 100644
+index 0000000..23e240d
+--- /dev/null
++++ b/include/bl31/atom_sched.h
+@@ -0,0 +1,47 @@
++#ifndef _ATOM_SCHED_H_
++#define _ATOM_SCHED_H_
++
++#include <stdint.h>
++
++#define SHADOW_ATOM_QUEUE_MAX 64U
++
++#define SHADOW_ATOM_SUBMIT_GRANTED 0U
++#define SHADOW_ATOM_SUBMIT_QUEUED  1U
++#define SHADOW_ATOM_SUBMIT_DENIED  2U
++
++#define SHADOW_ATOM_KILL_SOFT_STOP      1U
++#define SHADOW_ATOM_KILL_HARD_STOP      2U
++#define SHADOW_ATOM_KILL_RESET          3U
++#define SHADOW_ATOM_ABORT_SIGNATURE     4U
++#define SHADOW_ATOM_ABORT_SOFT_STOP     5U
++
++#define SHADOW_ATOM_QUERY_STATE_SUMMARY       0U
++#define SHADOW_ATOM_QUERY_STATE_PID           1U
++#define SHADOW_ATOM_QUERY_STATE_CTX_ID        2U
++#define SHADOW_ATOM_QUERY_STATE_ATOM_ID       3U
++#define SHADOW_ATOM_QUERY_STATE_JC            4U
++#define SHADOW_ATOM_QUERY_STATE_ADDR_LOCK_TAG 5U
++#define SHADOW_ATOM_QUERY_STATE_COUNTERS0     6U
++#define SHADOW_ATOM_QUERY_STATE_COUNTERS1     7U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS0 8U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS1 9U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS2 10U
++
++#define SHADOW_ATOM_STATE_FLAG_ACTIVE          (1U << 0)
++#define SHADOW_ATOM_STATE_FLAG_PREEMPT_PENDING (1U << 1)
++#define SHADOW_ATOM_STATE_FLAG_ABORT_PENDING   (1U << 2)
++
++uint64_t shadow_atom_submit_begin(uint32_t pid, uint64_t ctx_id,
++				  uint64_t atom_id, uint64_t jc);
++uint64_t shadow_atom_query_ready(uint32_t pid, uint64_t ctx_id,
++				 uint64_t atom_id);
++uint64_t shadow_atom_query_state(uint32_t field);
++int shadow_atom_finish(uint32_t ticket, uint32_t result);
++int shadow_atom_abort(uint32_t ticket, uint32_t reason);
++int shadow_atom_kill_begin(uint32_t ticket, uint32_t reason);
++int shadow_atom_cancel_pending(uint32_t pid, uint64_t ctx_id,
++			       uint64_t atom_id);
++void shadow_atom_forget_pid(uint32_t pid);
++void shadow_atom_sched_init(void);
++
++#endif
+diff --git a/include/bl31/list.h b/include/bl31/list.h
+new file mode 100644
+index 0000000..f5374c6
+--- /dev/null
++++ b/include/bl31/list.h
+@@ -0,0 +1,405 @@
++#ifndef _LIST_H_
++#define _LIST_H_
++
++#include <stdbool.h>
++
++
++#define LIST_HEAD_INIT(name) {&(name), &(name)}
++
++#define LIST_HEAD(name) \
++	struct list_head name = LIST_HEAD_INIT(name)
++
++#define container_of(ptr, type, member) ({                      \
++        const typeof( ((type *)0)->member ) *__mptr = (ptr);    \
++        (type *)( (char *)__mptr - offsetof(type,member) ); })
++
++struct list_head
++{
++	struct list_head *next, *prev;
++};
++
++static inline void INIT_LIST_HEAD(struct list_head *list)
++{
++	list->next = list;
++	list->prev = list;
++}
++
++static inline bool __list_add_valid(struct list_head *new,
++									struct list_head *prev,
++									struct list_head *next)
++{
++	return true;
++}
++static inline bool __list_del_entry_valid(struct list_head *entry)
++{
++	return true;
++}
++
++static inline void __list_add(struct list_head *new,
++							  struct list_head *prev,
++							  struct list_head *next)
++{
++	if (!__list_add_valid(new, prev, next))
++		return;
++
++	next->prev = new;
++	new->next = next;
++	new->prev = prev;
++	prev->next = new;
++}
++
++static inline void list_add(struct list_head *new, struct list_head *head)
++{
++	__list_add(new, head, head->next);
++}
++
++static inline void list_add_tail(struct list_head *new, struct list_head *head)
++{
++	__list_add(new, head->prev, head);
++}
++
++static inline void __list_del(struct list_head *prev, struct list_head *next)
++{
++	next->prev = prev;
++	prev->next = next;
++}
++
++static inline void __list_del_clearprev(struct list_head *entry)
++{
++	__list_del(entry->prev, entry->next);
++	entry->prev = NULL;
++}
++
++static inline void __list_del_entry(struct list_head *entry)
++{
++	if (!__list_del_entry_valid(entry))
++		return;
++
++	__list_del(entry->prev, entry->next);
++}
++
++static inline void list_del(struct list_head *entry)
++{
++	__list_del_entry(entry);
++	entry->next = (struct list_head *)0xDEADBEEF;
++	entry->prev = (struct list_head *)0xCAFEBABE;
++}
++
++static inline void list_replace(struct list_head *old,
++								struct list_head *new)
++{
++	new->next = old->next;
++	new->next->prev = new;
++	new->prev = old->prev;
++	new->prev->next = new;
++}
++
++static inline void list_replace_init(struct list_head *old,
++									 struct list_head *new)
++{
++	list_replace(old, new);
++	INIT_LIST_HEAD(old);
++}
++
++static inline void list_swap(struct list_head *entry1,
++							 struct list_head *entry2)
++{
++	struct list_head *pos = entry2->prev;
++
++	list_del(entry2);
++	list_replace(entry1, entry2);
++	if (pos == entry1)
++		pos = entry2;
++	list_add(entry1, pos);
++}
++
++static inline void list_del_init(struct list_head *entry)
++{
++	__list_del_entry(entry);
++	INIT_LIST_HEAD(entry);
++}
++
++static inline void list_move(struct list_head *list, struct list_head *head)
++{
++	__list_del_entry(list);
++	list_add(list, head);
++}
++
++static inline void list_move_tail(struct list_head *list,
++								  struct list_head *head)
++{
++	__list_del_entry(list);
++	list_add_tail(list, head);
++}
++
++static inline void list_bulk_move_tail(struct list_head *head,
++									   struct list_head *first,
++									   struct list_head *last)
++{
++	first->prev->next = last->next;
++	last->next->prev = first->prev;
++
++	head->prev->next = first;
++	first->prev = head->prev;
++
++	last->next = head;
++	head->prev = last;
++}
++
++static inline int list_is_first(const struct list_head *list, const struct list_head *head)
++{
++	return list->prev == head;
++}
++
++static inline int list_is_last(const struct list_head *list, const struct list_head *head)
++{
++	return list->next == head;
++}
++
++static inline int list_is_head(const struct list_head *list, const struct list_head *head)
++{
++	return list == head;
++}
++
++static inline int list_empty(struct list_head *head)
++{
++	return head->next == head;
++}
++
++static inline void list_del_init_careful(struct list_head *entry)
++{
++	__list_del_entry(entry);
++	entry->prev = entry;
++	entry->next = entry;
++}
++
++static inline int list_empty_careful(const struct list_head *head)
++{
++	struct list_head *next = head->next;
++	return list_is_head(next, head) && (next == head->prev);
++}
++
++static inline void list_rotate_left(struct list_head *head)
++{
++	struct list_head *first;
++
++	if (!list_empty(head))
++	{
++		first = head->next;
++		list_move_tail(first, head);
++	}
++}
++
++static inline void list_rotate_to_front(struct list_head *list,
++										struct list_head *head)
++{
++	list_move_tail(head, list);
++}
++
++static inline int list_is_singular(struct list_head *head)
++{
++	return !list_empty(head) && (head->next == head->prev);
++}
++
++static inline void __list_cut_position(struct list_head *list,
++									   struct list_head *head, struct list_head *entry)
++{
++	struct list_head *new_first = entry->next;
++	list->next = head->next;
++	list->next->prev = list;
++	list->prev = entry;
++	entry->next = list;
++	head->next = new_first;
++	new_first->prev = head;
++}
++
++static inline void list_cut_position(struct list_head *list,
++									 struct list_head *head, struct list_head *entry)
++{
++	if (list_empty(head))
++		return;
++	if (list_is_singular(head) && !list_is_head(entry, head) && (entry != head->next))
++		return;
++	if (list_is_head(entry, head))
++		INIT_LIST_HEAD(list);
++	else
++		__list_cut_position(list, head, entry);
++}
++
++static inline void list_cut_before(struct list_head *list,
++								   struct list_head *head,
++								   struct list_head *entry)
++{
++	if (head->next == entry)
++	{
++		INIT_LIST_HEAD(list);
++		return;
++	}
++	list->next = head->next;
++	list->next->prev = list;
++	list->prev = entry->prev;
++	list->prev->next = list;
++	head->next = entry;
++	entry->prev = head;
++}
++
++static inline void __list_splice(const struct list_head *list,
++								 struct list_head *prev,
++								 struct list_head *next)
++{
++	struct list_head *first = list->next;
++	struct list_head *last = list->prev;
++
++	first->prev = prev;
++	prev->next = first;
++
++	last->next = next;
++	next->prev = last;
++}
++
++static inline void list_splice(struct list_head *list,
++							   struct list_head *head)
++{
++	if (!list_empty(list))
++		__list_splice(list, head, head->next);
++}
++
++static inline void list_splice_tail(struct list_head *list,
++									struct list_head *head)
++{
++	if (!list_empty(list))
++		__list_splice(list, head->prev, head);
++}
++
++static inline void list_splice_init(struct list_head *list,
++									struct list_head *head)
++{
++	if (!list_empty(list))
++	{
++		__list_splice(list, head, head->next);
++		INIT_LIST_HEAD(list);
++	}
++}
++
++static inline void list_splice_tail_init(struct list_head *list,
++										 struct list_head *head)
++{
++	if (!list_empty(list))
++	{
++		__list_splice(list, head->prev, head);
++		INIT_LIST_HEAD(list);
++	}
++}
++
++#define list_entry(ptr, type, member) \
++	container_of(ptr, type, member)
++
++#define list_first_entry(ptr, type, member) \
++	list_entry((ptr)->next, type, member)
++
++#define list_last_entry(ptr, type, member) \
++	list_entry((ptr)->prev, type, member)
++
++#define list_first_entry_or_null(ptr, type, member) ({        \
++	struct list_head *head__ = (ptr);                         \
++	struct list_head *pos__ = READ_ONCE(head__->next);        \
++	pos__ != head__ ? list_entry(pos__, type, member) : NULL; \
++})
++
++#define list_next_entry(pos, member) \
++	list_entry((pos)->member.next, typeof(*(pos)), member)
++
++#define list_next_entry_circular(pos, head, member) \
++	(list_is_last(&(pos)->member, head) ? list_first_entry(head, typeof(*(pos)), member) : list_next_entry(pos, member))
++
++#define list_prev_entry(pos, member) \
++	list_entry((pos)->member.prev, typeof(*(pos)), member)
++
++#define list_prev_entry_circular(pos, head, member) \
++	(list_is_first(&(pos)->member, head) ? list_last_entry(head, typeof(*(pos)), member) : list_prev_entry(pos, member))
++
++#define list_for_each(pos, head) \
++	for (pos = (head)->next; !list_is_head(pos, (head)); pos = pos->next)
++
++#define list_for_each_rcu(pos, head)          \
++	for (pos = rcu_dereference((head)->next); \
++		 !list_is_head(pos, (head));          \
++		 pos = rcu_dereference(pos->next))
++
++#define list_for_each_continue(pos, head) \
++	for (pos = pos->next; !list_is_head(pos, (head)); pos = pos->next)
++
++#define list_for_each_prev(pos, head) \
++	for (pos = (head)->prev; !list_is_head(pos, (head)); pos = pos->prev)
++
++#define list_for_each_safe(pos, n, head)    \
++	for (pos = (head)->next, n = pos->next; \
++		 !list_is_head(pos, (head));        \
++		 pos = n, n = pos->next)
++
++#define list_for_each_prev_safe(pos, n, head) \
++	for (pos = (head)->prev, n = pos->prev;   \
++		 !list_is_head(pos, (head));          \
++		 pos = n, n = pos->prev)
++
++#define list_entry_is_head(pos, head, member) \
++	(&pos->member == (head))
++
++#define list_for_each_entry(pos, head, member)               \
++	for (pos = list_first_entry(head, typeof(*pos), member); \
++		 !list_entry_is_head(pos, head, member);             \
++		 pos = list_next_entry(pos, member))
++
++#define list_for_each_entry_reverse(pos, head, member)      \
++	for (pos = list_last_entry(head, typeof(*pos), member); \
++		 !list_entry_is_head(pos, head, member);            \
++		 pos = list_prev_entry(pos, member))
++
++#define list_prepare_entry(pos, head, member) \
++	((pos) ?: list_entry(head, typeof(*pos), member))
++
++#define list_for_each_entry_continue(pos, head, member) \
++	for (pos = list_next_entry(pos, member);            \
++		 !list_entry_is_head(pos, head, member);        \
++		 pos = list_next_entry(pos, member))
++
++#define list_for_each_entry_continue_reverse(pos, head, member) \
++	for (pos = list_prev_entry(pos, member);                    \
++		 !list_entry_is_head(pos, head, member);                \
++		 pos = list_prev_entry(pos, member))
++
++#define list_for_each_entry_from(pos, head, member) \
++	for (; !list_entry_is_head(pos, head, member);  \
++		 pos = list_next_entry(pos, member))
++
++#define list_for_each_entry_from_reverse(pos, head, member) \
++	for (; !list_entry_is_head(pos, head, member);          \
++		 pos = list_prev_entry(pos, member))
++
++#define list_for_each_entry_safe(pos, n, head, member)       \
++	for (pos = list_first_entry(head, typeof(*pos), member), \
++		n = list_next_entry(pos, member);                    \
++		 !list_entry_is_head(pos, head, member);             \
++		 pos = n, n = list_next_entry(n, member))
++
++#define list_for_each_entry_safe_continue(pos, n, head, member) \
++	for (pos = list_next_entry(pos, member),                    \
++		n = list_next_entry(pos, member);                       \
++		 !list_entry_is_head(pos, head, member);                \
++		 pos = n, n = list_next_entry(n, member))
++
++#define list_for_each_entry_safe_from(pos, n, head, member) \
++	for (n = list_next_entry(pos, member);                  \
++		 !list_entry_is_head(pos, head, member);            \
++		 pos = n, n = list_next_entry(n, member))
++
++#define list_for_each_entry_safe_reverse(pos, n, head, member) \
++	for (pos = list_last_entry(head, typeof(*pos), member),    \
++		n = list_prev_entry(pos, member);                      \
++		 !list_entry_is_head(pos, head, member);               \
++		 pos = n, n = list_prev_entry(n, member))
++
++#define list_safe_reset_next(pos, n, member) \
++	n = list_next_entry(pos, member)
++
++#endif
+diff --git a/include/bl31/mem_util.h b/include/bl31/mem_util.h
+new file mode 100644
+index 0000000..da55af0
+--- /dev/null
++++ b/include/bl31/mem_util.h
+@@ -0,0 +1,13 @@
++#ifndef _MEM_UTIL_H_
++#define _MEM_UTIL_H_
++
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++
++
++void fast_memset(void *dst, unsigned long val, size_t size);
++void fast_memcpy(void *dst, void *src, size_t size);
++void mmio_memcpy(void *dst, void *src, size_t size);
++
++#endif
+diff --git a/include/bl31/mmio_util.h b/include/bl31/mmio_util.h
+new file mode 100644
+index 0000000..b12d849
+--- /dev/null
++++ b/include/bl31/mmio_util.h
+@@ -0,0 +1,153 @@
++#ifndef _MMIO_UTIL_H_
++#define _MMIO_UTIL_H_
++
++
++#define GPU_MMIO_BASE 0xE82C0000
++#define GPU_MMIO_SIZE 0x4000
++
++#define GPU_ID 0x000
++#define GPU_IRQ_RAWSTAT 0x020
++#define GPU_IRQ_CLEAR 0x024
++#define GPU_IRQ_MASK 0x028
++#define GPU_IRQ_STATUS 0x02C
++#define GPU_COMMAND 0x030
++#define GPU_STATUS 0x034
++#define GPU_FAULTSTATUS 0x03C
++#define GPU_FAULTADDRESS_LO 0x040
++#define GPU_FAULTADDRESS_HI 0x044
++#define PWR_KEY 0x050
++#define PWR_OVERRIDE0 0x054
++#define PWR_OVERRIDE1 0x058
++#define PRFCNT_BASE_LO 0x060
++#define PRFCNT_BASE_HI 0x064
++#define PRFCNT_CONFIG 0x068
++#define PRFCNT_JM_EN 0x06C
++#define PRFCNT_SHADER_EN 0x070
++#define PRFCNT_TILER_EN 0x074
++#define PRFCNT_MMU_L2_EN 0x07C
++#define SHADER_READY_LO 0x140
++#define SHADER_READY_HI 0x144
++#define TILER_READY_LO 0x150
++#define TILER_READY_HI 0x154
++#define L2_READY_LO 0x160
++#define L2_READY_HI 0x164
++#define SHADER_PWRON_LO 0x180
++#define SHADER_PWRON_HI 0x184
++#define TILER_PWRON_LO 0x190
++#define TILER_PWRON_HI 0x194
++#define L2_PWRON_LO 0x1A0
++#define L2_PWRON_HI 0x1A4
++#define SHADER_PWROFF_LO 0x1C0
++#define SHADER_PWROFF_HI 0x1C4
++#define TILER_PWROFF_LO 0x1D0
++#define TILER_PWROFF_HI 0x1D4
++#define L2_PWROFF_LO 0x1E0
++#define L2_PWROFF_HI 0x1E4
++#define SHADER_PWRTRANS_LO 0x200
++#define SHADER_PWRTRANS_HI 0x204
++#define TILER_PWRTRANS_LO 0x210
++#define TILER_PWRTRANS_HI 0x214
++#define L2_PWRTRANS_LO 0x220
++#define L2_PWRTRANS_HI 0x224
++#define COHERENCY_ENABLE 0x304
++#define STACK_READY_LO 0xE10
++#define STACK_READY_HI 0xE14
++#define STACK_PWRON_LO 0xE20
++#define STACK_PWRON_HI 0xE24
++#define STACK_PWROFF_LO 0xE30
++#define STACK_PWROFF_HI 0xE34
++#define STACK_PWRTRANS_LO 0xE40
++#define STACK_PWRTRANS_HI 0xE44
++#define JM_CONFIG 0xF00
++#define SHADER_CONFIG 0xF04
++#define TILER_CONFIG 0xF08
++#define L2_MMU_CONFIG 0xF0C
++#define JOB_IRQ_RAWSTAT 0x000
++#define JOB_IRQ_CLEAR 0x004
++#define JOB_IRQ_MASK 0x008
++#define JOB_IRQ_JS_STATE 0x010
++#define JOB_IRQ_STATUS 0x00C
++#define JS_HEAD_LO 0x00
++#define JS_HEAD_HI 0x04
++#define JS_TAIL_LO 0x08
++#define JS_TAIL_HI 0x0C
++#define JS_AFFINITY_LO 0x10
++#define JS_AFFINITY_HI 0x14
++#define JS_CONFIG 0x18
++#define JS_XAFFINITY 0x1C
++#define JS_COMMAND 0x20
++#define JS_STATUS 0x24
++#define JS_HEAD_NEXT_LO 0x40
++#define JS_HEAD_NEXT_HI 0x44
++#define JS_AFFINITY_NEXT_LO 0x50
++#define JS_AFFINITY_NEXT_HI 0x54
++#define JS_CONFIG_NEXT 0x58
++#define JS_XAFFINITY_NEXT 0x5C
++#define JS_COMMAND_NEXT 0x60
++#define JS_FLUSH_ID_NEXT 0x70
++#define MMU_IRQ_RAWSTAT 0x000
++#define MMU_IRQ_CLEAR 0x004
++#define MMU_IRQ_MASK 0x008
++#define MMU_IRQ_STATUS 0x00C
++#define AS_COMMAND 0x18
++#define AS_TRANSTAB_LO 0x00
++#define AS_TRANSTAB_HI 0x04
++#define AS_MEMATTR_LO 0x08
++#define AS_MEMATTR_HI 0x0C
++#define AS_LOCKADDR_LO 0x10
++#define AS_LOCKADDR_HI 0x14
++#define AS_COMMAND 0x18
++#define AS_FAULTSTATUS 0x1C
++#define AS_FAULTADDRESS_LO 0x20
++#define AS_FAULTADDRESS_HI 0x24
++#define AS_STATUS 0x28
++#define AS_TRANSCFG_LO 0x30
++#define AS_TRANSCFG_HI 0x34
++#define AS_FAULTEXTRA_LO 0x38
++#define AS_FAULTEXTRA_HI 0x3C
++
++#define GPU_CONTROL_BASE 0x0000
++#define GPU_CONTROL_REG(r) (GPU_CONTROL_BASE + (r))
++#define JOB_CONTROL_BASE 0x1000
++#define JOB_CONTROL_REG(r) (JOB_CONTROL_BASE + (r))
++#define JOB_SLOT0 0x800
++#define JOB_SLOT_REG(n, r) (JOB_SLOT0 + ((n) << 7) + (r))
++#define MMU_CONTROL_BASE 0x2000
++#define MMU_CONTROL_REG(r) (MMU_CONTROL_BASE + (r))
++#define MMU_AS0 0x400
++#define MMU_AS_REG(n, r) (MMU_AS0 + ((n) << 6) + (r))
++
++#define GPU_COMMAND_NOP 0x00
++#define GPU_COMMAND_SOFT_RESET \
++    0x01
++#define GPU_COMMAND_HARD_RESET 0x02
++#define GPU_COMMAND_PRFCNT_CLEAR \
++    0x03
++#define GPU_COMMAND_PRFCNT_SAMPLE \
++    0x04
++#define GPU_COMMAND_CYCLE_COUNT_START \
++    0x05
++#define GPU_COMMAND_CYCLE_COUNT_STOP \
++    0x06
++#define GPU_COMMAND_CLEAN_CACHES 0x07
++#define GPU_COMMAND_CLEAN_INV_CACHES 0x08
++#define GPU_COMMAND_SET_PROTECTED_MODE 0x09
++
++#define JS_COMMAND_START 0x01
++
++#define GPU_FAULT (1U << 0)
++#define MULTIPLE_GPU_FAULTS (1U << 7)
++#define RESET_COMPLETED (1U << 8)
++#define POWER_CHANGED_SINGLE \
++    (1U << 9)
++#define POWER_CHANGED_ALL (1U << 10)
++#define PRFCNT_SAMPLE_COMPLETED (1U << 16)
++#define CLEAN_CACHES_COMPLETED (1U << 17)
++#define FLUSH_PA_RANGE_COMPLETED \
++    (1 << 20)
++#define GPU_IRQ_REG_COMMON                                                   \
++    (GPU_FAULT | MULTIPLE_GPU_FAULTS | RESET_COMPLETED | POWER_CHANGED_ALL | \
++     PRFCNT_SAMPLE_COMPLETED)
++#define GPU_IRQ_REG_ALL (GPU_IRQ_REG_COMMON)
++
++#endif
+diff --git a/include/bl31/secure_util.h b/include/bl31/secure_util.h
+new file mode 100644
+index 0000000..2a45548
+--- /dev/null
++++ b/include/bl31/secure_util.h
+@@ -0,0 +1,44 @@
++#ifndef _SECURE_UTIL_H_
++#define _SECURE_UTIL_H_
++
++#include <stddef.h>
++
++#ifndef SECURE_MEM_BASE
++#define SECURE_MEM_BASE 0x41000000ULL
++#endif
++
++#ifndef SECURE_MEM_SIZE
++#define SECURE_MEM_SIZE 0x4000000ULL
++#endif
++
++#ifndef SECURE_OVERFLOW_LIMIT
++#define SECURE_OVERFLOW_LIMIT (SECURE_MEM_BASE + 0x40000000ULL)
++#endif
++#define SECURE_OVERFLOW_BASE  (SECURE_MEM_BASE + SECURE_MEM_SIZE)
++#define SECURE_OVERFLOW_SIZE  (SECURE_OVERFLOW_LIMIT - SECURE_OVERFLOW_BASE)
++
++#ifndef PAGE_SIZE
++#define PAGE_SIZE       0x1000
++#endif
++
++#define PAGES_COUNT     (SECURE_MEM_SIZE / PAGE_SIZE)
++#define BITMAP_SIZE     ((PAGES_COUNT + 7) / 8)
++
++#define OVERFLOW_MAX_SLOTS 64
++
++enum secure_mem_stats_field {
++	SECURE_MEM_STATS_ALLOC_COUNT = 0,
++	SECURE_MEM_STATS_FREE_COUNT = 1,
++	SECURE_MEM_STATS_TOTAL_ALLOC_BYTES = 2,
++	SECURE_MEM_STATS_TOTAL_FREE_BYTES = 3,
++	SECURE_MEM_STATS_CURRENT_BYTES = 4,
++	SECURE_MEM_STATS_PEAK_BYTES = 5,
++};
++
++void  secure_mem_init(void);
++void  secure_mem_reset_stats(void);
++void *secure_mem_alloc(size_t size);
++void  secure_mem_free(void *ptr);
++uint64_t secure_mem_query_stats(uint32_t field);
++
++#endif
+diff --git a/include/bl31/shadow_mgmt.h b/include/bl31/shadow_mgmt.h
+new file mode 100644
+index 0000000..03ae083
+--- /dev/null
++++ b/include/bl31/shadow_mgmt.h
+@@ -0,0 +1,20 @@
++#ifndef _SHADOW_MGMT_H_
++#define _SHADOW_MGMT_H_
++
++
++void shadow_init(uintptr_t cma_addr);
++void shadow_exit(void);
++struct shadow_gpu_mmio *shadow_alloc(uint64_t context_handle, uint32_t pid,
++				    uint32_t ppid, uintptr_t virt_addr);
++int shadow_free_handle(uint64_t context_handle);
++uintptr_t shadow_get_mmio(uint32_t pid);
++void shadow_log_mmio(uint32_t pid, int cmd_type, uint64_t cmd_val, int reg_idx);
++void shadow_log_as_full(uint32_t pid, uint32_t as_idx, uint32_t cmd_val,
++			uint64_t transtab, uint64_t memattr, uint64_t lockaddr,
++			uint64_t transcfg);
++void shadow_enable_interrupt(uint32_t pid);
++void shadow_disable_interrupt(uint32_t pid);
++int shadow_clear_replay_metadata(uint32_t pid);
++uint64_t shadow_get_addr_lock_tag(uint32_t pid);
++
++#endif
+diff --git a/include/bl31/shadow_util.h b/include/bl31/shadow_util.h
+new file mode 100644
+index 0000000..661235a
+--- /dev/null
++++ b/include/bl31/shadow_util.h
+@@ -0,0 +1,151 @@
++#ifndef _SHADOW_UTIL_H_
++#define _SHADOW_UTIL_H_
++
++
++#include <common/debug.h>
++#include <arch_helpers.h>
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <assert.h>
++
++#include "list.h"
++#include "mmio_util.h"
++#include "mem_util.h"
++
++
++#define SHADOW_GPU_MMIO_MAX 3
++#define COMMAND_REGS_MAX 0xE0
++
++typedef enum
++{
++	COMMAND_GPU,
++	COMMAND_JS,
++	COMMAND_AS,
++	COMMAND_GPU_IRQ,
++	COMMAND_JS_IRQ,
++	COMMAND_AS_IRQ,
++	COMMAND_PWRON,
++	COMMAND_PWROFF,
++} command_types;
++
++typedef enum
++{
++	POWER_SHADER,
++	POWER_TILER,
++	POWER_L2,
++	POWER_STACK,
++} power_types;
++
++#define MAX_VAL(a, b) ((a) > (b) ? (a) : (b))
++
++
++struct shadow_gpu_mmio
++{
++	uint64_t context_handle;
++	uint32_t pid, ppid;
++	int idx;
++	uintptr_t phys_shadow_reg;
++	uintptr_t virt_shadow_reg;
++	uint32_t shadow_reg_size;
++	uint64_t as_transtab_cache[16];
++	struct list_head list;
++	struct list_head commands_list;
++};
++
++struct command_regs
++{
++	int idx;
++	command_types type;
++	uint64_t cmd_val;
++	struct list_head list;
++};
++
++struct gpu_command_regs
++{
++	struct command_regs header;
++	uint32_t gpu_irq_mask;
++};
++
++struct js_command_regs
++{
++	struct command_regs header;
++	uint32_t job_irq_mask;
++	int js_idx;
++	uint64_t js_head;
++	uint64_t js_affinity;
++	uint32_t js_config;
++	uint32_t js_xaffinity;
++	uint32_t js_flush_id;
++};
++
++struct as_command_regs
++{
++	struct command_regs header;
++	uint32_t mmu_irq_mask;
++	int as_idx;
++	uint64_t as_transcfg;
++	uint64_t as_transtab;
++	uint64_t as_memattr;
++	uint64_t as_lockaddr;
++};
++
++struct gpu_irq_command_regs
++{
++	struct command_regs header;
++	uint32_t gpu_irq_mask;
++};
++
++struct js_irq_command_regs
++{
++	struct command_regs header;
++	uint32_t job_irq_mask;
++};
++
++struct as_irq_command_regs
++{
++	struct command_regs header;
++	uint32_t mmu_irq_mask;
++};
++
++struct pwron_command_regs
++{
++	struct command_regs header;
++	power_types pwr_type;
++};
++
++struct pwroff_command_regs
++{
++	struct command_regs header;
++	power_types pwr_type;
++};
++
++
++uint32_t inline read_reg(uintptr_t reg_base, uint32_t reg_offset)
++{
++	return *(volatile uint32_t *)(reg_base + reg_offset);
++}
++
++void inline write_reg(uintptr_t reg_base, uint32_t reg_offset, uint32_t value)
++{
++	*(volatile uint32_t *)(reg_base + reg_offset) = value;
++}
++
++int get_aval_idx(uint8_t *in_use_array, int array_size);
++uintptr_t shadow_get_reg_by_pid(uint32_t pid, int is_physical);
++void record_gpu_command_regs(uint32_t pid, uint32_t cmd_val);
++void record_js_command_regs(uint32_t pid, uint32_t cmd_val, int js_idx);
++void record_as_command_regs(uint32_t pid, uint32_t cmd_val, int as_idx);
++void record_gpu_irq_command_regs(uint32_t pid, uint32_t cmd_val);
++void record_js_irq_command_regs(uint32_t pid, uint32_t cmd_val);
++void record_as_irq_command_regs(uint32_t pid, uint32_t cmd_val);
++void record_pwron_command_regs(uint32_t pid, uint64_t cmd_val, int pwr_type);
++void record_pwroff_command_regs(uint32_t pid, uint64_t cmd_val, int pwr_type);
++int shadow_has_pending_commands(uint32_t pid);
++void replay_command_regs(uint32_t pid);
++void copy_status_regs(uint32_t pid);
++
++#include <lib/spinlock.h>
++extern spinlock_t shadow_lock;
++
++#endif
+diff --git a/include/bl31/signature_util.h b/include/bl31/signature_util.h
+new file mode 100644
+index 0000000..61b0097
+--- /dev/null
++++ b/include/bl31/signature_util.h
+@@ -0,0 +1,30 @@
++#ifndef _SIGNATURE_UTIL_H_
++#define _SIGNATURE_UTIL_H_
++
++#define SIZE_OF_HMAC 20
++#define SIZE_OF_KEY 1024
++#define SIZE_OF_MSG 1024
++#define MAX_CTX 3
++#define MAX_JOB 256
++
++struct signature {
++    uint64_t jc_addr;
++    uint8_t sig[SIZE_OF_HMAC];
++};
++
++struct gpu_ctx_info {
++    uint32_t pid;
++    uint64_t ctx_addr;
++    uint64_t last_allowed_token;
++    uint32_t job_head;
++    uint32_t job_tail;
++    struct signature job_list[MAX_JOB];
++};
++
++struct gpu_ctx_info *map_gpu_ctx_info(uint32_t pid, uint64_t ctx_addr);
++int unmap_gpu_ctx_info(uint32_t pid);
++void store_signature(uint32_t pid, uint64_t jc, const uint8_t *sig, uint32_t sig_len);
++int check_signature(uint32_t pid, uint64_t job_token);
++uint64_t signature_query_state(uint32_t field);
++
++#endif

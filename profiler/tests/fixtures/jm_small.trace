@@ -1,0 +1,10 @@
+1000000000 100 cl_membw R 32 0 0x60a00010 kbase_reg_get_gpu_id
+1000000100 100 cl_membw R 32 7 0x00000000 kbase_reg_read32
+1000000200 100 cl_membw W 32 11 0x00000003 kbase_reg_write32
+1000000300 100 cl_membw R 32 54 0x00000001 kbase_pm_wait_for_desired_state
+1000000400 100 cl_membw W 32 77 0x00000001 kbase_job_irq_handler
+1000000500 100 cl_membw W 32 78 0x00000001 kbase_job_irq_clear
+1000000600 100 cl_membw R 32 391 0x00000000 kbase_mmu_irq_handler
+1000000700 100 cl_membw W 32 392 0x00000000 kbase_mmu_irq_clear
+1000000800 100 cl_membw R 32 26 0x0000002a kbase_reg_read32
+1000000900 100 cl_membw R 32 81 0x00000002 kbase_reg_read32

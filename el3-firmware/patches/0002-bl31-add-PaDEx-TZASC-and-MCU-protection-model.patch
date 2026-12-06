@@ -1,0 +1,1146 @@
+From e91b4c0ab124714220e3461d2cbcf7826ec67d18 Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 2/4] bl31: add PaDEx TZASC and MCU protection model
+
+---
+ bl31/padex_protection.c         | 961 ++++++++++++++++++++++++++++++++
+ include/bl31/padex_protection.h | 200 +++++++
+ 2 files changed, 1161 insertions(+)
+ create mode 100644 bl31/padex_protection.c
+ create mode 100644 include/bl31/padex_protection.h
+
+diff --git a/bl31/padex_protection.c b/bl31/padex_protection.c
+new file mode 100644
+index 0000000..ac3005d
+--- /dev/null
++++ b/bl31/padex_protection.c
+@@ -0,0 +1,944 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <bl31/padex_protection.h>
++
++#include <limits.h>
++#include <string.h>
++
++#ifndef PADEX_HOST_TEST
++#include <arch_helpers.h>
++#include <lib/spinlock.h>
++#else
++typedef struct {
++	unsigned int unused;
++} spinlock_t;
++
++static inline void spin_lock(spinlock_t *lock)
++{
++	(void)lock;
++}
++
++static inline void spin_unlock(spinlock_t *lock)
++{
++	(void)lock;
++}
++#endif
++
++#define PADEX_SHADOW_BASE               PADEX_CONTEXT_SHADOW_BASE
++#define PADEX_SHADOW_SIZE               UINT64_C(0x00400000)
++#define PADEX_SECURE_MEMORY_BASE         PADEX_CONTEXT_MEMORY_BASE
++#define PADEX_SECURE_MEMORY_SIZE         UINT64_C(0x40000000)
++
++#define PADEX_EDMAC_MMIO_BASE            UINT64_C(0xfdf30000)
++#define PADEX_IOMCU_DMAC_MMIO_BASE       UINT64_C(0xffd77000)
++#define PADEX_ASP_DMAC_MMIO_BASE         UINT64_C(0xe804b000)
++#define PADEX_DMAC_MMIO_SIZE             UINT64_C(0x1000)
++
++#define PADEX_REGION_SHADOW              1U
++#define PADEX_REGION_SECURE_MEMORY       2U
++#define PADEX_REGION_CONTEXT_FIRST       3U
++#define PADEX_REGION_EDMAC_MMIO          24U
++#define PADEX_REGION_IOMCU_DMAC_MMIO     25U
++#define PADEX_REGION_ASP_DMAC_MMIO       26U
++#define PADEX_REGION_MCU_FIRMWARE        27U
++
++static struct padex_tzasc_region tzasc_regions[PADEX_TZASC_MAX_REGIONS];
++static bool tzasc_default_nonsecure_access;
++static spinlock_t tzasc_lock;
++
++struct padex_context_extent {
++	uint64_t base;
++	size_t size;
++	uint8_t enabled;
++};
++
++struct padex_context_slot {
++	uint64_t handle;
++	uint64_t memory_base;
++	uint64_t shadow_base;
++	uint64_t allocated_bytes;
++	uint32_t generation;
++	uint32_t context_tag;
++	uint32_t extent_count;
++	uint8_t core;
++	uint8_t nsaid;
++	uint8_t state;
++	struct padex_context_extent extents[PADEX_CONTEXT_MAX_EXTENTS];
++};
++
++static struct padex_context_slot context_slots[PADEX_TZASC_MAX_CONTEXTS];
++static spinlock_t context_lock;
++
++static spinlock_t dma_lock;
++static uint64_t dma_approved;
++static uint64_t dma_denied;
++static uint64_t dma_invalid;
++
++struct padex_mcu_guard {
++	uint64_t base;
++	size_t size;
++	uint8_t digest[PADEX_MCU_DIGEST_MAX_SIZE];
++	size_t digest_size;
++	uint8_t loader_nsaid;
++	uint8_t gpu_nsaid;
++	enum padex_mcu_state state;
++};
++
++static struct padex_mcu_guard mcu_guard;
++static spinlock_t mcu_lock;
++
++static int padex_range_top(uint64_t base, size_t size, uint64_t *top)
++{
++	if ((size == 0U) || ((uint64_t)(size - 1U) > UINT64_MAX - base))
++		return PADEX_PROT_INVALID;
++
++	*top = base + (uint64_t)size - 1U;
++	return PADEX_PROT_OK;
++}
++
++static uint64_t padex_context_make_handle(unsigned int slot, unsigned int core,
++					  uint32_t generation)
++{
++	return ((uint64_t)generation << PADEX_CONTEXT_HANDLE_GEN_SHIFT) |
++	       ((uint64_t)core << PADEX_CONTEXT_HANDLE_CORE_SHIFT) |
++	       (uint64_t)(slot + 1U);
++}
++
++static bool padex_context_handle_matches(const struct padex_context_slot *slot,
++					 uint64_t handle)
++{
++	return (slot->state == PADEX_CONTEXT_ACTIVE) &&
++	       (handle != 0U) && (slot->handle == handle);
++}
++
++static bool padex_ranges_overlap(uint64_t first_base, size_t first_size,
++				 uint64_t second_base, size_t second_size)
++{
++	uint64_t first_top;
++	uint64_t second_top;
++
++	if ((padex_range_top(first_base, first_size, &first_top) != PADEX_PROT_OK) ||
++	    (padex_range_top(second_base, second_size, &second_top) != PADEX_PROT_OK))
++		return true;
++
++	return (first_base <= second_top) && (second_base <= first_top);
++}
++
++static bool padex_region_permission(const struct padex_tzasc_region *region,
++				    uint8_t nsaid, bool secure, bool write)
++{
++	uint32_t permission;
++
++	if (secure) {
++		permission = write ? PADEX_TZASC_SEC_WRITE : PADEX_TZASC_SEC_READ;
++		return (region->secure_access & permission) != 0U;
++	}
++
++	permission = write ? PADEX_TZASC_NS_WRITE(nsaid) :
++			     PADEX_TZASC_NS_READ(nsaid);
++	return (region->nsaid_access & permission) != 0U;
++}
++
++static const struct padex_tzasc_region *padex_find_region_locked(uint64_t address)
++{
++	int region_id;
++
++	for (region_id = (int)PADEX_TZASC_MAX_REGIONS - 1; region_id > 0;
++	     region_id--) {
++		const struct padex_tzasc_region *region = &tzasc_regions[region_id];
++
++		if ((region->enabled != 0U) && (address >= region->base) &&
++		    (address <= region->top))
++			return region;
++	}
++
++	return NULL;
++}
++
++void padex_tzasc_reset(bool default_nonsecure_access)
++{
++	spin_lock(&tzasc_lock);
++	memset(tzasc_regions, 0, sizeof(tzasc_regions));
++	tzasc_default_nonsecure_access = default_nonsecure_access;
++	spin_unlock(&tzasc_lock);
++}
++
++int padex_tzasc_configure_region(unsigned int region_id, uint64_t base,
++				 size_t size, uint8_t secure_access,
++				 uint32_t nsaid_access)
++{
++	struct padex_tzasc_region *region;
++	uint64_t top;
++
++	if ((region_id == 0U) || (region_id >= PADEX_TZASC_MAX_REGIONS) ||
++	    (secure_access > PADEX_TZASC_SEC_RDWR) ||
++	    (padex_range_top(base, size, &top) != PADEX_PROT_OK) ||
++	    ((base & (PADEX_TZASC_PAGE_SIZE - 1U)) != 0U) ||
++	    (((top + 1U) & (PADEX_TZASC_PAGE_SIZE - 1U)) != 0U))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&tzasc_lock);
++	region = &tzasc_regions[region_id];
++	region->base = base;
++	region->top = top;
++	region->secure_access = secure_access;
++	region->nsaid_access = nsaid_access;
++	region->enabled = 1U;
++	spin_unlock(&tzasc_lock);
++
++	return PADEX_PROT_OK;
++}
++
++int padex_tzasc_disable_region(unsigned int region_id)
++{
++	if ((region_id == 0U) || (region_id >= PADEX_TZASC_MAX_REGIONS))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&tzasc_lock);
++	memset(&tzasc_regions[region_id], 0, sizeof(tzasc_regions[region_id]));
++	spin_unlock(&tzasc_lock);
++	return PADEX_PROT_OK;
++}
++
++int padex_tzasc_get_region(unsigned int region_id,
++			   struct padex_tzasc_region *region)
++{
++	if ((region == NULL) || (region_id == 0U) ||
++	    (region_id >= PADEX_TZASC_MAX_REGIONS))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&tzasc_lock);
++	if (tzasc_regions[region_id].enabled == 0U) {
++		spin_unlock(&tzasc_lock);
++		return PADEX_PROT_NOT_FOUND;
++	}
++	*region = tzasc_regions[region_id];
++	spin_unlock(&tzasc_lock);
++	return PADEX_PROT_OK;
++}
++
++int padex_tzasc_check_access(uint64_t address, size_t size, uint8_t nsaid,
++			     bool secure, bool write)
++{
++	uint64_t cursor;
++	uint64_t top;
++
++	if ((!secure && (nsaid >= PADEX_TZASC_MAX_NSAIDS)) ||
++	    (padex_range_top(address, size, &top) != PADEX_PROT_OK))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&tzasc_lock);
++	cursor = address;
++	for (;;) {
++		const struct padex_tzasc_region *region;
++		uint64_t next_boundary = top;
++		unsigned int region_id;
++		bool have_boundary = false;
++
++		region = padex_find_region_locked(cursor);
++		if (region != NULL) {
++			if (!padex_region_permission(region, nsaid, secure, write)) {
++				spin_unlock(&tzasc_lock);
++				return PADEX_PROT_DENIED;
++			}
++		} else if (!secure && !tzasc_default_nonsecure_access) {
++			spin_unlock(&tzasc_lock);
++			return PADEX_PROT_DENIED;
++		}
++
++		for (region_id = 1U; region_id < PADEX_TZASC_MAX_REGIONS;
++		     region_id++) {
++			const struct padex_tzasc_region *candidate =
++				&tzasc_regions[region_id];
++			uint64_t boundary;
++
++			if (candidate->enabled == 0U)
++				continue;
++			if ((candidate->base > cursor) && (candidate->base <= top) &&
++			    (!have_boundary || (candidate->base < next_boundary))) {
++				next_boundary = candidate->base;
++				have_boundary = true;
++			}
++			if (candidate->top == UINT64_MAX)
++				continue;
++			boundary = candidate->top + 1U;
++			if ((boundary > cursor) && (boundary <= top) &&
++			    (!have_boundary || (boundary < next_boundary))) {
++				next_boundary = boundary;
++				have_boundary = true;
++			}
++		}
++
++		if (!have_boundary)
++			break;
++		cursor = next_boundary;
++	}
++
++	spin_unlock(&tzasc_lock);
++	return PADEX_PROT_OK;
++}
++
++static unsigned int padex_context_memory_region(unsigned int context_slot)
++{
++	return PADEX_REGION_CONTEXT_FIRST + (context_slot * 2U);
++}
++
++int padex_tzasc_bind_context(unsigned int context_slot, uint8_t core_nsaid,
++			     uint64_t memory_base, size_t memory_size,
++			     uint64_t shadow_base, size_t shadow_size)
++{
++	unsigned int memory_region;
++	uint32_t memory_access;
++	int ret;
++
++	if ((context_slot >= PADEX_TZASC_MAX_CONTEXTS) ||
++	    (core_nsaid > PADEX_NSAID_CPU_LAST))
++		return PADEX_PROT_INVALID;
++
++	memory_region = padex_context_memory_region(context_slot);
++	memory_access = PADEX_TZASC_NS_RDWR(PADEX_NSAID_HERMES) |
++			PADEX_TZASC_NS_RDWR(core_nsaid) |
++			PADEX_TZASC_NS_RDWR(PADEX_NSAID_GPU);
++	ret = padex_tzasc_configure_region(memory_region, memory_base,
++					  memory_size, PADEX_TZASC_SEC_RDWR,
++					  memory_access);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++
++	ret = padex_tzasc_configure_region(memory_region + 1U, shadow_base,
++					  shadow_size, PADEX_TZASC_SEC_RDWR,
++					  PADEX_TZASC_NS_RDWR(PADEX_NSAID_HERMES) |
++					  PADEX_TZASC_NS_RDWR(core_nsaid));
++	if (ret != PADEX_PROT_OK)
++		(void)padex_tzasc_disable_region(memory_region);
++
++	return ret;
++}
++
++int padex_tzasc_unbind_context(unsigned int context_slot)
++{
++	unsigned int memory_region;
++
++	if (context_slot >= PADEX_TZASC_MAX_CONTEXTS)
++		return PADEX_PROT_INVALID;
++
++	memory_region = padex_context_memory_region(context_slot);
++	(void)padex_tzasc_disable_region(memory_region);
++	(void)padex_tzasc_disable_region(memory_region + 1U);
++	return PADEX_PROT_OK;
++}
++
++void padex_context_reset(void)
++{
++	unsigned int slot;
++
++	spin_lock(&context_lock);
++	memset(context_slots, 0, sizeof(context_slots));
++	for (slot = 0U; slot < PADEX_TZASC_MAX_CONTEXTS; slot++) {
++		context_slots[slot].memory_base = PADEX_CONTEXT_MEMORY_BASE +
++			((uint64_t)slot * PADEX_CONTEXT_MEMORY_SIZE);
++		context_slots[slot].shadow_base = PADEX_CONTEXT_SHADOW_BASE +
++			((uint64_t)slot * PADEX_CONTEXT_SHADOW_SIZE);
++		context_slots[slot].core = (uint8_t)(PADEX_CONTEXT_CORE_FIRST + slot);
++		context_slots[slot].nsaid = context_slots[slot].core;
++	}
++	spin_unlock(&context_lock);
++}
++
++int64_t padex_context_alloc(uint32_t context_tag)
++{
++	struct padex_context_slot *entry = NULL;
++	uint32_t generation;
++	unsigned int slot;
++	unsigned int selected_slot = PADEX_TZASC_MAX_CONTEXTS;
++	int ret;
++
++	spin_lock(&context_lock);
++	for (slot = 0U; slot < PADEX_TZASC_MAX_CONTEXTS; slot++) {
++		if ((context_tag != 0U) &&
++		    (context_slots[slot].state == PADEX_CONTEXT_ACTIVE) &&
++		    (context_slots[slot].context_tag == context_tag)) {
++			spin_unlock(&context_lock);
++			return PADEX_PROT_BUSY;
++		}
++		if ((entry == NULL) &&
++		    (context_slots[slot].state == PADEX_CONTEXT_FREE)) {
++			entry = &context_slots[slot];
++			selected_slot = slot;
++		}
++	}
++	if (entry == NULL) {
++		spin_unlock(&context_lock);
++		return PADEX_PROT_NO_RESOURCE;
++	}
++	slot = selected_slot;
++
++	generation = entry->generation + 1U;
++	if (generation == 0U)
++		generation = 1U;
++	entry->generation = generation;
++	entry->context_tag = context_tag;
++	entry->handle = padex_context_make_handle(slot, entry->core, generation);
++	entry->allocated_bytes = 0U;
++	entry->extent_count = 0U;
++	memset(entry->extents, 0, sizeof(entry->extents));
++
++	ret = padex_tzasc_bind_context(slot, entry->nsaid,
++				       entry->memory_base,
++				       (size_t)PADEX_CONTEXT_MEMORY_SIZE,
++				       entry->shadow_base,
++				       (size_t)PADEX_CONTEXT_SHADOW_SIZE);
++	if (ret != PADEX_PROT_OK) {
++		entry->handle = 0U;
++		entry->context_tag = 0U;
++		spin_unlock(&context_lock);
++		return ret;
++	}
++
++	entry->state = PADEX_CONTEXT_ACTIVE;
++	spin_unlock(&context_lock);
++	return (int64_t)entry->handle;
++}
++
++int padex_context_release(uint64_t handle)
++{
++	struct padex_context_slot *entry;
++	unsigned int slot = padex_context_handle_slot(handle);
++	int ret;
++
++	if (slot >= PADEX_TZASC_MAX_CONTEXTS)
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&context_lock);
++	entry = &context_slots[slot];
++	if (!padex_context_handle_matches(entry, handle)) {
++		spin_unlock(&context_lock);
++		return PADEX_PROT_DENIED;
++	}
++	if (entry->extent_count != 0U) {
++		spin_unlock(&context_lock);
++		return PADEX_PROT_BUSY;
++	}
++
++	ret = padex_tzasc_unbind_context(slot);
++	if (ret == PADEX_PROT_OK) {
++		entry->state = PADEX_CONTEXT_FREE;
++		entry->handle = 0U;
++		entry->context_tag = 0U;
++		entry->allocated_bytes = 0U;
++		memset(entry->extents, 0, sizeof(entry->extents));
++	}
++	spin_unlock(&context_lock);
++	return ret;
++}
++
++uint64_t padex_context_memory_alloc(uint64_t handle, size_t size)
++{
++	struct padex_context_slot *entry;
++	struct padex_context_extent *extent = NULL;
++	uint64_t pool_top;
++	uint64_t candidate;
++	size_t aligned_size;
++	unsigned int iteration;
++	unsigned int index;
++	unsigned int slot = padex_context_handle_slot(handle);
++
++	if ((slot >= PADEX_TZASC_MAX_CONTEXTS) || (size == 0U) ||
++	    (size > (size_t)PADEX_CONTEXT_MEMORY_SIZE) ||
++	    (size > SIZE_MAX - (size_t)(PADEX_TZASC_PAGE_SIZE - 1U)))
++		return 0U;
++	aligned_size = (size + (size_t)PADEX_TZASC_PAGE_SIZE - 1U) &
++		       ~((size_t)PADEX_TZASC_PAGE_SIZE - 1U);
++
++	spin_lock(&context_lock);
++	entry = &context_slots[slot];
++	if (!padex_context_handle_matches(entry, handle)) {
++		spin_unlock(&context_lock);
++		return 0U;
++	}
++
++	for (index = 0U; index < PADEX_CONTEXT_MAX_EXTENTS; index++) {
++		if (entry->extents[index].enabled == 0U) {
++			extent = &entry->extents[index];
++			break;
++		}
++	}
++	if (extent == NULL) {
++		spin_unlock(&context_lock);
++		return 0U;
++	}
++
++	pool_top = entry->memory_base + PADEX_CONTEXT_MEMORY_SIZE;
++	candidate = entry->memory_base;
++	for (iteration = 0U; iteration <= PADEX_CONTEXT_MAX_EXTENTS; iteration++) {
++		bool moved = false;
++
++		if ((candidate > pool_top) ||
++		    ((uint64_t)aligned_size > pool_top - candidate)) {
++			spin_unlock(&context_lock);
++			return 0U;
++		}
++
++		for (index = 0U; index < PADEX_CONTEXT_MAX_EXTENTS; index++) {
++			struct padex_context_extent *used = &entry->extents[index];
++			uint64_t used_end;
++
++			if (used->enabled == 0U)
++				continue;
++			if (!padex_ranges_overlap(candidate, aligned_size,
++						  used->base, used->size))
++				continue;
++			used_end = used->base + (uint64_t)used->size;
++			if (used_end > candidate)
++				candidate = used_end;
++			moved = true;
++		}
++		if (!moved)
++			break;
++	}
++	if (iteration > PADEX_CONTEXT_MAX_EXTENTS) {
++		spin_unlock(&context_lock);
++		return 0U;
++	}
++
++	extent->base = candidate;
++	extent->size = aligned_size;
++	extent->enabled = 1U;
++	entry->extent_count++;
++	entry->allocated_bytes += aligned_size;
++#ifndef PADEX_HOST_TEST
++	memset((void *)(uintptr_t)candidate, 0, aligned_size);
++	flush_dcache_range((uintptr_t)candidate, aligned_size);
++#endif
++	spin_unlock(&context_lock);
++	return candidate;
++}
++
++int padex_context_memory_free(uint64_t handle, uint64_t address)
++{
++	struct padex_context_slot *entry;
++	unsigned int index;
++	unsigned int slot = padex_context_handle_slot(handle);
++
++	if (slot >= PADEX_TZASC_MAX_CONTEXTS)
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&context_lock);
++	entry = &context_slots[slot];
++	if (!padex_context_handle_matches(entry, handle)) {
++		spin_unlock(&context_lock);
++		return PADEX_PROT_DENIED;
++	}
++	for (index = 0U; index < PADEX_CONTEXT_MAX_EXTENTS; index++) {
++		struct padex_context_extent *extent = &entry->extents[index];
++
++		if ((extent->enabled != 0U) && (extent->base == address)) {
++			entry->allocated_bytes -= extent->size;
++			entry->extent_count--;
++			memset(extent, 0, sizeof(*extent));
++			spin_unlock(&context_lock);
++			return PADEX_PROT_OK;
++		}
++	}
++	spin_unlock(&context_lock);
++	return PADEX_PROT_NOT_FOUND;
++}
++
++static uint64_t padex_context_handle_by_tag(uint32_t context_tag)
++{
++	uint64_t handle = 0U;
++	unsigned int slot;
++
++	if (context_tag == 0U)
++		return 0U;
++
++	spin_lock(&context_lock);
++	for (slot = 0U; slot < PADEX_TZASC_MAX_CONTEXTS; slot++) {
++		if ((context_slots[slot].state == PADEX_CONTEXT_ACTIVE) &&
++		    (context_slots[slot].context_tag == context_tag)) {
++			handle = context_slots[slot].handle;
++			break;
++		}
++	}
++	spin_unlock(&context_lock);
++	return handle;
++}
++
++uint64_t padex_context_memory_alloc_by_tag(uint32_t context_tag, size_t size)
++{
++	uint64_t handle = padex_context_handle_by_tag(context_tag);
++
++	return handle == 0U ? 0U : padex_context_memory_alloc(handle, size);
++}
++
++int padex_context_memory_free_by_tag(uint32_t context_tag, uint64_t address)
++{
++	uint64_t handle = padex_context_handle_by_tag(context_tag);
++
++	return handle == 0U ? PADEX_PROT_NOT_FOUND :
++		padex_context_memory_free(handle, address);
++}
++
++uint64_t padex_context_query(unsigned int context_slot, uint32_t field)
++{
++	const struct padex_context_slot *entry;
++	uint64_t value;
++
++	if (context_slot >= PADEX_TZASC_MAX_CONTEXTS)
++		return 0U;
++
++	spin_lock(&context_lock);
++	entry = &context_slots[context_slot];
++	switch (field) {
++	case PADEX_CONTEXT_QUERY_STATE:
++		value = entry->state;
++		break;
++	case PADEX_CONTEXT_QUERY_HANDLE:
++		value = entry->handle;
++		break;
++	case PADEX_CONTEXT_QUERY_TAG:
++		value = entry->context_tag;
++		break;
++	case PADEX_CONTEXT_QUERY_CORE:
++		value = entry->core;
++		break;
++	case PADEX_CONTEXT_QUERY_NSAID:
++		value = entry->nsaid;
++		break;
++	case PADEX_CONTEXT_QUERY_MEMORY_BASE:
++		value = entry->memory_base;
++		break;
++	case PADEX_CONTEXT_QUERY_MEMORY_SIZE:
++		value = PADEX_CONTEXT_MEMORY_SIZE;
++		break;
++	case PADEX_CONTEXT_QUERY_SHADOW_BASE:
++		value = entry->shadow_base;
++		break;
++	case PADEX_CONTEXT_QUERY_SHADOW_SIZE:
++		value = PADEX_CONTEXT_SHADOW_SIZE;
++		break;
++	case PADEX_CONTEXT_QUERY_ALLOCATED_BYTES:
++		value = entry->allocated_bytes;
++		break;
++	case PADEX_CONTEXT_QUERY_EXTENT_COUNT:
++		value = entry->extent_count;
++		break;
++	default:
++		value = 0U;
++		break;
++	}
++	spin_unlock(&context_lock);
++	return value;
++}
++
++uint64_t padex_context_shadow_base(uint64_t handle)
++{
++	unsigned int context_slot = padex_context_handle_slot(handle);
++	uint64_t shadow_base = 0U;
++
++	if (context_slot >= PADEX_TZASC_MAX_CONTEXTS)
++		return 0U;
++
++	spin_lock(&context_lock);
++	if (padex_context_handle_matches(&context_slots[context_slot], handle))
++		shadow_base = context_slots[context_slot].shadow_base;
++	spin_unlock(&context_lock);
++
++	return shadow_base;
++}
++
++static uint8_t padex_dma_nsaid(uint8_t controller)
++{
++	static const uint8_t nsaids[PADEX_DMA_CONTROLLER_COUNT] = {
++		[PADEX_DMA_EDMAC] = PADEX_NSAID_EDMAC,
++		[PADEX_DMA_IOMCU] = PADEX_NSAID_IOMCU_DMAC,
++		[PADEX_DMA_ASP] = PADEX_NSAID_ASP_DMAC,
++	};
++
++	return nsaids[controller];
++}
++
++static uint8_t padex_dma_channel_count(uint8_t controller)
++{
++	static const uint8_t channels[PADEX_DMA_CONTROLLER_COUNT] = {
++		[PADEX_DMA_EDMAC] = 16U,
++		[PADEX_DMA_IOMCU] = 8U,
++		[PADEX_DMA_ASP] = 16U,
++	};
++
++	return channels[controller];
++}
++
++void padex_dma_guard_reset(void)
++{
++	spin_lock(&dma_lock);
++	dma_approved = 0U;
++	dma_denied = 0U;
++	dma_invalid = 0U;
++	spin_unlock(&dma_lock);
++}
++
++int padex_dma_validate_transaction(const struct padex_dma_transaction *txn)
++{
++	uint8_t nsaid;
++	int ret;
++
++	if ((txn == NULL) || (txn->controller >= PADEX_DMA_CONTROLLER_COUNT) ||
++	    (txn->length == 0U) ||
++	    (txn->channel >= padex_dma_channel_count(txn->controller)))
++		return PADEX_PROT_INVALID;
++
++	nsaid = padex_dma_nsaid(txn->controller);
++	ret = padex_tzasc_check_access(txn->source, txn->length, nsaid,
++				       false, false);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++
++	return padex_tzasc_check_access(txn->destination, txn->length, nsaid,
++					false, true);
++}
++
++int padex_dma_emulate_submit(const struct padex_dma_transaction *txn)
++{
++	int ret = padex_dma_validate_transaction(txn);
++
++	spin_lock(&dma_lock);
++	if (ret == PADEX_PROT_OK)
++		dma_approved++;
++	else if (ret == PADEX_PROT_DENIED)
++		dma_denied++;
++	else
++		dma_invalid++;
++	spin_unlock(&dma_lock);
++
++	return ret;
++}
++
++uint64_t padex_dma_query_stats(uint32_t field)
++{
++	uint64_t value;
++
++	spin_lock(&dma_lock);
++	switch (field) {
++	case PADEX_DMA_STATS_APPROVED:
++		value = dma_approved;
++		break;
++	case PADEX_DMA_STATS_DENIED:
++		value = dma_denied;
++		break;
++	case PADEX_DMA_STATS_INVALID:
++		value = dma_invalid;
++		break;
++	default:
++		value = 0U;
++		break;
++	}
++	spin_unlock(&dma_lock);
++	return value;
++}
++
++int padex_dma_decode_mmio_write(uint64_t register_address, uint32_t value,
++				struct padex_dma_transaction *txn)
++{
++	(void)register_address;
++	(void)value;
++	(void)txn;
++	return PADEX_PROT_UNSUPPORTED;
++}
++
++void padex_mcu_guard_reset(uint8_t loader_nsaid, uint8_t gpu_nsaid)
++{
++	if (loader_nsaid >= PADEX_TZASC_MAX_NSAIDS)
++		loader_nsaid = PADEX_NSAID_HERMES;
++	if (gpu_nsaid >= PADEX_TZASC_MAX_NSAIDS)
++		gpu_nsaid = PADEX_NSAID_GPU;
++
++	spin_lock(&mcu_lock);
++	memset(&mcu_guard, 0, sizeof(mcu_guard));
++	mcu_guard.loader_nsaid = loader_nsaid;
++	mcu_guard.gpu_nsaid = gpu_nsaid;
++	(void)padex_tzasc_disable_region(PADEX_REGION_MCU_FIRMWARE);
++	spin_unlock(&mcu_lock);
++}
++
++int padex_mcu_measure_firmware(uint64_t firmware_base, size_t firmware_size,
++			       const uint8_t *digest, size_t digest_size)
++{
++	uint64_t top;
++
++	if ((digest == NULL) || (digest_size == 0U) ||
++	    (digest_size > PADEX_MCU_DIGEST_MAX_SIZE) ||
++	    (padex_range_top(firmware_base, firmware_size, &top) != PADEX_PROT_OK) ||
++	    ((firmware_base & (PADEX_TZASC_PAGE_SIZE - 1U)) != 0U) ||
++	    (((top + 1U) & (PADEX_TZASC_PAGE_SIZE - 1U)) != 0U))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&mcu_lock);
++	if (mcu_guard.state == PADEX_MCU_LOCKED) {
++		spin_unlock(&mcu_lock);
++		return PADEX_PROT_DENIED;
++	}
++	mcu_guard.base = firmware_base;
++	mcu_guard.size = firmware_size;
++	memset(mcu_guard.digest, 0, sizeof(mcu_guard.digest));
++	memcpy(mcu_guard.digest, digest, digest_size);
++	mcu_guard.digest_size = digest_size;
++	mcu_guard.state = PADEX_MCU_MEASURED;
++	spin_unlock(&mcu_lock);
++	return PADEX_PROT_OK;
++}
++
++int padex_mcu_lock_firmware(void)
++{
++	uint32_t read_access;
++	int ret;
++
++	spin_lock(&mcu_lock);
++	if (mcu_guard.state != PADEX_MCU_MEASURED) {
++		spin_unlock(&mcu_lock);
++		return PADEX_PROT_INVALID;
++	}
++	read_access = PADEX_TZASC_NS_READ(mcu_guard.loader_nsaid) |
++		      PADEX_TZASC_NS_READ(mcu_guard.gpu_nsaid);
++	ret = padex_tzasc_configure_region(PADEX_REGION_MCU_FIRMWARE,
++					  mcu_guard.base, mcu_guard.size,
++					  PADEX_TZASC_SEC_RDWR,
++					  read_access);
++	if (ret != PADEX_PROT_OK) {
++		spin_unlock(&mcu_lock);
++		return ret;
++	}
++	mcu_guard.state = PADEX_MCU_LOCKED;
++	spin_unlock(&mcu_lock);
++	return PADEX_PROT_OK;
++}
++
++int padex_mcu_emulate_load(uint64_t firmware_base, size_t firmware_size,
++			   const uint8_t *digest, size_t digest_size)
++{
++	int ret;
++
++	ret = padex_mcu_measure_firmware(firmware_base, firmware_size, digest,
++					 digest_size);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++	return padex_mcu_lock_firmware();
++}
++
++int padex_mcu_verify_firmware(const uint8_t *digest, size_t digest_size)
++{
++	uint8_t difference = 0U;
++	size_t i;
++
++	if ((digest == NULL) || (digest_size == 0U) ||
++	    (digest_size > PADEX_MCU_DIGEST_MAX_SIZE))
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&mcu_lock);
++	if ((mcu_guard.state == PADEX_MCU_EMPTY) ||
++	    (digest_size != mcu_guard.digest_size)) {
++		spin_unlock(&mcu_lock);
++		return PADEX_PROT_DENIED;
++	}
++	for (i = 0U; i < digest_size; i++)
++		difference |= digest[i] ^ mcu_guard.digest[i];
++	spin_unlock(&mcu_lock);
++
++	return difference == 0U ? PADEX_PROT_OK : PADEX_PROT_DENIED;
++}
++
++int padex_mcu_validate_access(uint64_t address, size_t size, uint8_t nsaid,
++			      bool secure, bool write)
++{
++	enum padex_mcu_state state;
++	uint8_t loader_nsaid;
++	uint64_t top;
++	uint64_t firmware_top;
++
++	if (padex_range_top(address, size, &top) != PADEX_PROT_OK)
++		return PADEX_PROT_INVALID;
++
++	spin_lock(&mcu_lock);
++	state = mcu_guard.state;
++	loader_nsaid = mcu_guard.loader_nsaid;
++	if ((state == PADEX_MCU_EMPTY) ||
++	    (padex_range_top(mcu_guard.base, mcu_guard.size, &firmware_top) !=
++	     PADEX_PROT_OK) || (address < mcu_guard.base) ||
++	    (top > firmware_top)) {
++		spin_unlock(&mcu_lock);
++		return PADEX_PROT_INVALID;
++	}
++	spin_unlock(&mcu_lock);
++
++	if (state == PADEX_MCU_MEASURED) {
++		if (secure || (nsaid == loader_nsaid))
++			return PADEX_PROT_OK;
++		return PADEX_PROT_DENIED;
++	}
++
++	return padex_tzasc_check_access(address, size, nsaid, secure, write);
++}
++
++enum padex_mcu_state padex_mcu_query_state(void)
++{
++	enum padex_mcu_state state;
++
++	spin_lock(&mcu_lock);
++	state = mcu_guard.state;
++	spin_unlock(&mcu_lock);
++	return state;
++}
++
++int padex_mcu_hash_firmware(const void *firmware, size_t firmware_size,
++			    uint8_t digest[PADEX_MCU_DIGEST_MAX_SIZE])
++{
++	(void)firmware;
++	(void)firmware_size;
++	(void)digest;
++	return PADEX_PROT_UNSUPPORTED;
++}
++
++int padex_protection_init(void)
++{
++	uint32_t shadow_access;
++	uint32_t secure_memory_access;
++	int ret;
++
++	padex_tzasc_reset(true);
++	padex_context_reset();
++	padex_mcu_guard_reset(PADEX_NSAID_HERMES, PADEX_NSAID_GPU);
++
++	shadow_access = PADEX_TZASC_NS_RDWR(PADEX_NSAID_HERMES);
++	ret = padex_tzasc_configure_region(PADEX_REGION_SHADOW,
++					  PADEX_SHADOW_BASE, PADEX_SHADOW_SIZE,
++					  PADEX_TZASC_SEC_RDWR, shadow_access);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++
++	secure_memory_access = PADEX_TZASC_NS_RDWR(PADEX_NSAID_HERMES) |
++			       PADEX_TZASC_NS_RDWR(PADEX_NSAID_GPU);
++	ret = padex_tzasc_configure_region(PADEX_REGION_SECURE_MEMORY,
++					  PADEX_SECURE_MEMORY_BASE,
++					  PADEX_SECURE_MEMORY_SIZE,
++					  PADEX_TZASC_SEC_RDWR,
++					  secure_memory_access);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++
++	ret = padex_tzasc_configure_region(PADEX_REGION_EDMAC_MMIO,
++					  PADEX_EDMAC_MMIO_BASE,
++					  PADEX_DMAC_MMIO_SIZE,
++					  PADEX_TZASC_SEC_RDWR, 0U);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++	ret = padex_tzasc_configure_region(PADEX_REGION_IOMCU_DMAC_MMIO,
++					  PADEX_IOMCU_DMAC_MMIO_BASE,
++					  PADEX_DMAC_MMIO_SIZE,
++					  PADEX_TZASC_SEC_RDWR, 0U);
++	if (ret != PADEX_PROT_OK)
++		return ret;
++	return padex_tzasc_configure_region(PADEX_REGION_ASP_DMAC_MMIO,
++					   PADEX_ASP_DMAC_MMIO_BASE,
++					   PADEX_DMAC_MMIO_SIZE,
++					   PADEX_TZASC_SEC_RDWR, 0U);
++}
+diff --git a/include/bl31/padex_protection.h b/include/bl31/padex_protection.h
+new file mode 100644
+index 0000000..bf3fd4a
+--- /dev/null
++++ b/include/bl31/padex_protection.h
+@@ -0,0 +1,178 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PADEX_PROTECTION_H
++#define PADEX_PROTECTION_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PADEX_TZASC_MAX_NSAIDS       16U
++#define PADEX_TZASC_MAX_REGIONS      32U
++#define PADEX_TZASC_PAGE_SIZE        0x1000ULL
++
++#define PADEX_MANAGED_CORE_COUNT     4U
++#define PADEX_HERMES_CORE            0U
++#define PADEX_CONTEXT_CORE_FIRST     1U
++#define PADEX_CONTEXT_CORE_LAST      3U
++
++#define PADEX_NSAID_CPU_FIRST        0U
++#define PADEX_NSAID_CPU_LAST         3U
++#define PADEX_NSAID_HERMES           0U
++#define PADEX_NSAID_GPU              8U
++#define PADEX_NSAID_EDMAC            9U
++#define PADEX_NSAID_IOMCU_DMAC       10U
++#define PADEX_NSAID_ASP_DMAC         11U
++
++#define PADEX_TZASC_NS_READ(nsaid)   (UINT32_C(1) << (nsaid))
++#define PADEX_TZASC_NS_WRITE(nsaid)  (UINT32_C(1) << (16U + (nsaid)))
++#define PADEX_TZASC_NS_RDWR(nsaid)   \
++	(PADEX_TZASC_NS_READ(nsaid) | PADEX_TZASC_NS_WRITE(nsaid))
++
++#define PADEX_TZASC_SEC_NONE         0U
++#define PADEX_TZASC_SEC_READ         1U
++#define PADEX_TZASC_SEC_WRITE        2U
++#define PADEX_TZASC_SEC_RDWR         3U
++
++enum padex_protection_result {
++	PADEX_PROT_OK = 0,
++	PADEX_PROT_DENIED = -1,
++	PADEX_PROT_INVALID = -2,
++	PADEX_PROT_NOT_FOUND = -3,
++	PADEX_PROT_UNSUPPORTED = -4,
++	PADEX_PROT_BUSY = -5,
++	PADEX_PROT_NO_RESOURCE = -6,
++};
++
++struct padex_tzasc_region {
++	uint64_t base;
++	uint64_t top;
++	uint32_t nsaid_access;
++	uint8_t secure_access;
++	uint8_t enabled;
++};
++
++void padex_tzasc_reset(bool default_nonsecure_access);
++int padex_tzasc_configure_region(unsigned int region_id, uint64_t base,
++				 size_t size, uint8_t secure_access,
++				 uint32_t nsaid_access);
++int padex_tzasc_disable_region(unsigned int region_id);
++int padex_tzasc_get_region(unsigned int region_id,
++			   struct padex_tzasc_region *region);
++int padex_tzasc_check_access(uint64_t address, size_t size, uint8_t nsaid,
++			     bool secure, bool write);
++
++#define PADEX_TZASC_MAX_CONTEXTS       3U
++#define PADEX_CONTEXT_MEMORY_BASE      UINT64_C(0x41000000)
++#define PADEX_CONTEXT_MEMORY_SIZE      UINT64_C(0x10000000)
++#define PADEX_CONTEXT_SHADOW_BASE      UINT64_C(0x40000000)
++#define PADEX_CONTEXT_SHADOW_SIZE      UINT64_C(0x00004000)
++#define PADEX_CONTEXT_MAX_EXTENTS      64U
++
++enum padex_context_state {
++	PADEX_CONTEXT_FREE = 0,
++	PADEX_CONTEXT_ACTIVE = 1,
++};
++
++enum padex_context_query_field {
++	PADEX_CONTEXT_QUERY_STATE = 0,
++	PADEX_CONTEXT_QUERY_HANDLE = 1,
++	PADEX_CONTEXT_QUERY_TAG = 2,
++	PADEX_CONTEXT_QUERY_CORE = 3,
++	PADEX_CONTEXT_QUERY_NSAID = 4,
++	PADEX_CONTEXT_QUERY_MEMORY_BASE = 5,
++	PADEX_CONTEXT_QUERY_MEMORY_SIZE = 6,
++	PADEX_CONTEXT_QUERY_SHADOW_BASE = 7,
++	PADEX_CONTEXT_QUERY_SHADOW_SIZE = 8,
++	PADEX_CONTEXT_QUERY_ALLOCATED_BYTES = 9,
++	PADEX_CONTEXT_QUERY_EXTENT_COUNT = 10,
++};
++
++#define PADEX_CONTEXT_HANDLE_SLOT_MASK UINT64_C(0xff)
++#define PADEX_CONTEXT_HANDLE_CORE_SHIFT 8U
++#define PADEX_CONTEXT_HANDLE_CORE_MASK  UINT64_C(0xff)
++#define PADEX_CONTEXT_HANDLE_GEN_SHIFT  32U
++
++static inline unsigned int padex_context_handle_slot(uint64_t handle)
++{
++	uint64_t encoded = handle & PADEX_CONTEXT_HANDLE_SLOT_MASK;
++
++	return encoded == 0U ? PADEX_TZASC_MAX_CONTEXTS :
++		(unsigned int)(encoded - 1U);
++}
++
++static inline unsigned int padex_context_handle_core(uint64_t handle)
++{
++	return (unsigned int)((handle >> PADEX_CONTEXT_HANDLE_CORE_SHIFT) &
++			      PADEX_CONTEXT_HANDLE_CORE_MASK);
++}
++
++void padex_context_reset(void);
++int64_t padex_context_alloc(uint32_t context_tag);
++int padex_context_release(uint64_t handle);
++uint64_t padex_context_memory_alloc(uint64_t handle, size_t size);
++int padex_context_memory_free(uint64_t handle, uint64_t address);
++uint64_t padex_context_memory_alloc_by_tag(uint32_t context_tag, size_t size);
++int padex_context_memory_free_by_tag(uint32_t context_tag, uint64_t address);
++uint64_t padex_context_query(unsigned int context_slot, uint32_t field);
++uint64_t padex_context_shadow_base(uint64_t handle);
++
++int padex_tzasc_bind_context(unsigned int context_slot, uint8_t core_nsaid,
++			     uint64_t memory_base, size_t memory_size,
++			     uint64_t shadow_base, size_t shadow_size);
++int padex_tzasc_unbind_context(unsigned int context_slot);
++
++enum padex_dma_controller {
++	PADEX_DMA_EDMAC = 0,
++	PADEX_DMA_IOMCU = 1,
++	PADEX_DMA_ASP = 2,
++	PADEX_DMA_CONTROLLER_COUNT,
++};
++
++struct padex_dma_transaction {
++	uint8_t controller;
++	uint8_t channel;
++	uint64_t source;
++	uint64_t destination;
++	size_t length;
++};
++
++enum padex_dma_stats_field {
++	PADEX_DMA_STATS_APPROVED = 0,
++	PADEX_DMA_STATS_DENIED = 1,
++	PADEX_DMA_STATS_INVALID = 2,
++};
++
++void padex_dma_guard_reset(void);
++int padex_dma_validate_transaction(const struct padex_dma_transaction *txn);
++int padex_dma_emulate_submit(const struct padex_dma_transaction *txn);
++uint64_t padex_dma_query_stats(uint32_t field);
++
++int padex_dma_decode_mmio_write(uint64_t register_address, uint32_t value,
++				struct padex_dma_transaction *txn);
++
++#define PADEX_MCU_DIGEST_MAX_SIZE      32U
++
++enum padex_mcu_state {
++	PADEX_MCU_EMPTY = 0,
++	PADEX_MCU_MEASURED = 1,
++	PADEX_MCU_LOCKED = 2,
++};
++
++void padex_mcu_guard_reset(uint8_t loader_nsaid, uint8_t gpu_nsaid);
++int padex_mcu_measure_firmware(uint64_t firmware_base, size_t firmware_size,
++			       const uint8_t *digest, size_t digest_size);
++int padex_mcu_lock_firmware(void);
++int padex_mcu_emulate_load(uint64_t firmware_base, size_t firmware_size,
++			   const uint8_t *digest, size_t digest_size);
++int padex_mcu_verify_firmware(const uint8_t *digest, size_t digest_size);
++int padex_mcu_validate_access(uint64_t address, size_t size, uint8_t nsaid,
++			      bool secure, bool write);
++enum padex_mcu_state padex_mcu_query_state(void);
++
++int padex_mcu_hash_firmware(const void *firmware, size_t firmware_size,
++			    uint8_t digest[PADEX_MCU_DIGEST_MAX_SIZE]);
++
++int padex_protection_init(void);
++
++#endif

@@ -1,0 +1,3664 @@
+From a56f78bb2a5c052aa3b829f15a42eb1bf3ada19f Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 5/5] mali: integrate PaDEx context manager and MMIO shadowing
+
+---
+ drivers/gpu/arm/Kconfig                       |   2 +-
+ drivers/gpu/arm/midgard/Kbuild                |   1 +
+ drivers/gpu/arm/midgard/Kconfig               |  16 -
+ drivers/gpu/arm/midgard/Makefile              |   3 +-
+ .../arm/midgard/arbiter/mali_kbase_arbif.c    |   2 +-
+ .../gpu/mali_kbase_debug_job_fault_backend.c  |  16 +-
+ .../backend/gpu/mali_kbase_irq_linux.c        |  45 +-
+ .../midgard/backend/gpu/mali_kbase_jm_hw.c    |  96 ++-
+ .../midgard/backend/gpu/mali_kbase_jm_rb.c    | 203 ++++-
+ .../backend/gpu/mali_kbase_js_backend.c       |  15 +-
+ .../backend/gpu/mali_kbase_pm_backend.c       |   2 +-
+ .../backend/gpu/mali_kbase_pm_driver.c        |  21 +-
+ .../context/backend/mali_kbase_context_csf.c  |  13 +
+ .../context/backend/mali_kbase_context_jm.c   |  76 +-
+ .../arm/midgard/context/mali_kbase_context.c  |   9 +-
+ .../mali_kbase_debug_ktrace_codes_jm.h        |   6 +-
+ .../device/backend/mali_kbase_device_hw_jm.c  |   1 +
+ .../arm/midgard/device/mali_kbase_device.c    |   4 -
+ .../backend/mali_kbase_hw_access_real_hw.c    | 692 +++++++++++-------
+ .../gpu/arm/midgard/jm/mali_kbase_jm_defs.h   |  34 +-
+ .../gpu/arm/midgard/mali_kbase_core_linux.c   | 172 ++++-
+ .../arm/midgard/mali_kbase_debug_job_fault.c  |   7 +-
+ drivers/gpu/arm/midgard/mali_kbase_defs.h     |  19 +-
+ drivers/gpu/arm/midgard/mali_kbase_gpuprops.c |   4 +-
+ drivers/gpu/arm/midgard/mali_kbase_jd.c       |  44 +-
+ drivers/gpu/arm/midgard/mali_kbase_js.c       |   4 +-
+ drivers/gpu/arm/midgard/mali_kbase_mem.c      |  43 +-
+ .../gpu/arm/midgard/mali_kbase_mem_linux.c    |  27 +-
+ .../gpu/arm/midgard/mali_kbase_mem_migrate.c  |  28 +-
+ drivers/gpu/arm/midgard/mali_kbase_mem_pool.c | 298 +++++++-
+ .../arm/midgard/mali_kbase_mem_pool_group.c   |  11 +
+ .../arm/midgard/mali_kbase_mem_pool_group.h   |   3 +
+ .../midgard/mali_kbase_regs_history_debugfs.c |  10 +-
+ drivers/gpu/arm/midgard/mali_kbase_softjobs.c |  16 +-
+ .../gpu/arm/midgard/mali_kbase_sync_file.c    |   4 +-
+ .../midgard/mmu/backend/mali_kbase_mmu_jm.c   |   7 +-
+ drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c  |  55 +-
+ .../midgard/mmu/mali_kbase_mmu_hw_direct.c    |  21 +-
+ drivers/gpu/arm/midgard/platform/Kconfig      |   2 +-
+ .../uapi/gpu/arm/midgard/mali_kbase_ioctl.h   |   3 +
+ 40 files changed, 1564 insertions(+), 471 deletions(-)
+
+diff --git a/drivers/gpu/arm/Kconfig b/drivers/gpu/arm/Kconfig
+index 66d6dc6..d99f725 100644
+--- a/drivers/gpu/arm/Kconfig
++++ b/drivers/gpu/arm/Kconfig
+@@ -19,5 +19,5 @@
+ #
+ 
+ menu "ARM GPU Configuration"
+-source "drivers/gpu/arm/midgard/Kconfig"
++source "$(MALI_KCONFIG_EXT_PREFIX)drivers/gpu/arm/midgard/Kconfig"
+ endmenu
+diff --git a/drivers/gpu/arm/midgard/Kbuild b/drivers/gpu/arm/midgard/Kbuild
+index 0572d75..cc7a0da 100644
+--- a/drivers/gpu/arm/midgard/Kbuild
++++ b/drivers/gpu/arm/midgard/Kbuild
+@@ -218,6 +218,7 @@ INCLUDE_SUBDIR = \
+     $(src)/device/Kbuild \
+     $(src)/backend/gpu/Kbuild \
+     $(src)/mmu/Kbuild \
++    $(src)/shadow/Kbuild \
+     $(src)/tl/Kbuild \
+     $(src)/hwcnt/Kbuild \
+     $(src)/gpu/Kbuild \
+diff --git a/drivers/gpu/arm/midgard/Kconfig b/drivers/gpu/arm/midgard/Kconfig
+index c45f077..e7031e4 100644
+--- a/drivers/gpu/arm/midgard/Kconfig
++++ b/drivers/gpu/arm/midgard/Kconfig
+@@ -365,22 +365,6 @@ config MALI_HW_ERRATA_1485982_USE_CLOCK_ALTERNATIVE
+ 	  tree using the property, opp-mali-errata-1485982. Otherwise the
+ 	  slowest clock will be selected.
+ 
+-config DISABLE_MMIO_TEST
+-	bool "Block MMIO after GPU job submission"
+-	depends on MALI_MIDGARD && MALI_EXPERT
+-	default n
+-	help
+-	  When enabled, a runtime flag is set immediately after a GPU job (katom)
+-	  is submitted to hardware via kbase_job_hw_submit(). While the flag is
+-	  set, all MMIO register reads and writes (kbase_reg_read32,
+-	  kbase_reg_read64, kbase_reg_read64_coherent, kbase_reg_write32,
+-	  kbase_reg_write64) return early without touching hardware. The flag is
+-	  cleared automatically at the start of the job IRQ handler before any
+-	  MMIO access occurs.
+-
+-	  This is a test/debugging option to simulate MMIO unavailability after
+-	  job submission. If unsure, say N.
+-
+ endif
+ 
+ config MALI_ARBITRATION
+diff --git a/drivers/gpu/arm/midgard/Makefile b/drivers/gpu/arm/midgard/Makefile
+index 3219ac7..2fcb1cb 100644
+--- a/drivers/gpu/arm/midgard/Makefile
++++ b/drivers/gpu/arm/midgard/Makefile
+@@ -185,8 +185,7 @@ ifeq ($(MALI_KCONFIG_EXT_PREFIX),)
+         CONFIG_MALI_KUTF_MGM_INTEGRATION_TEST \
+         CONFIG_MALI_XEN \
+         CONFIG_MALI_CORESIGHT \
+-        CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD \
+-        CONFIG_DISABLE_MMIO_TEST
++        CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD
+ 
+ 
+ 
+diff --git a/drivers/gpu/arm/midgard/arbiter/mali_kbase_arbif.c b/drivers/gpu/arm/midgard/arbiter/mali_kbase_arbif.c
+index c290dd6..6ead9c5 100644
+--- a/drivers/gpu/arm/midgard/arbiter/mali_kbase_arbif.c
++++ b/drivers/gpu/arm/midgard/arbiter/mali_kbase_arbif.c
+@@ -137,7 +137,6 @@ static void on_gpu_granted(struct device *dev)
+ }
+ 
+ /**
+- * on_gpu_lost() - sends KBASE_VM_GPU_LOST_EVT event  on GPU granted
+  * @dev: arbiter interface device handle
+  *
+  * call back function to signal a GPU LOST event from arbiter interface
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_debug_job_fault_backend.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_debug_job_fault_backend.c
+index af8d1e3..61ca13a 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_debug_job_fault_backend.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_debug_job_fault_backend.c
+@@ -26,7 +26,6 @@
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 
+-/*GPU_CONTROL_REG(r)*/
+ static unsigned int gpu_control_reg_snapshot[] = { GPU_CONTROL_ENUM(GPU_ID),
+ 						   GPU_CONTROL_ENUM(SHADER_READY),
+ 						   GPU_CONTROL_ENUM(TILER_READY),
+@@ -48,7 +47,6 @@ static unsigned int job_slot_reg_snapshot[] = {
+ 	JOB_SLOT_ENUM(0, CONFIG_NEXT) - JOB_SLOT_BASE_ENUM(0)
+ };
+ 
+-/*MMU_CONTROL_REG(r)*/
+ static unsigned int mmu_reg_snapshot[] = { MMU_CONTROL_ENUM(IRQ_MASK),
+ 					   MMU_CONTROL_ENUM(IRQ_STATUS) };
+ 
+@@ -73,7 +71,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 	slot_number = kctx->kbdev->gpu_props.num_job_slots;
+ 	as_number = kctx->kbdev->gpu_props.num_address_spaces;
+ 
+-	/* get the GPU control registers*/
+ 	for (i = 0; i < ARRAY_SIZE(gpu_control_reg_snapshot); i++) {
+ 		kctx->reg_dump[offset] = gpu_control_reg_snapshot[i];
+ 		if (kbase_reg_is_size64(kctx->kbdev, kctx->reg_dump[offset]))
+@@ -82,7 +79,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 			offset += 2;
+ 	}
+ 
+-	/* get the Job control registers*/
+ 	for (i = 0; i < ARRAY_SIZE(job_control_reg_snapshot); i++) {
+ 		kctx->reg_dump[offset] = job_control_reg_snapshot[i];
+ 		if (kbase_reg_is_size64(kctx->kbdev, kctx->reg_dump[offset]))
+@@ -91,7 +87,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 			offset += 2;
+ 	}
+ 
+-	/* get the Job Slot registers*/
+ 	for (j = 0; j < slot_number; j++) {
+ 		for (i = 0; i < ARRAY_SIZE(job_slot_reg_snapshot); i++) {
+ 			kctx->reg_dump[offset] = JOB_SLOT_BASE_OFFSET(j) + job_slot_reg_snapshot[i];
+@@ -102,7 +97,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 		}
+ 	}
+ 
+-	/* get the MMU registers*/
+ 	for (i = 0; i < ARRAY_SIZE(mmu_reg_snapshot); i++) {
+ 		kctx->reg_dump[offset] = mmu_reg_snapshot[i];
+ 		if (kbase_reg_is_size64(kctx->kbdev, kctx->reg_dump[offset]))
+@@ -111,7 +105,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 			offset += 2;
+ 	}
+ 
+-	/* get the Address space registers*/
+ 	for (j = 0; j < as_number; j++) {
+ 		for (i = 0; i < ARRAY_SIZE(as_reg_snapshot); i++) {
+ 			kctx->reg_dump[offset] = MMU_AS_BASE_OFFSET(j) + as_reg_snapshot[i];
+@@ -124,7 +117,6 @@ bool kbase_debug_job_fault_reg_snapshot_init(struct kbase_context *kctx, int reg
+ 
+ 	WARN_ON(offset >= (reg_range * 2 / 4));
+ 
+-	/* set the termination flag*/
+ 	kctx->reg_dump[offset] = REGISTER_DUMP_TERMINATION_FLAG;
+ 	kctx->reg_dump[offset + 1] = REGISTER_DUMP_TERMINATION_FLAG;
+ 
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c
+index 00311de..4dced86 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_irq_linux.c
+@@ -24,6 +24,7 @@
+ #include <backend/gpu/mali_kbase_irq_internal.h>
+ 
+ #include <linux/interrupt.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ #if IS_ENABLED(CONFIG_MALI_REAL_HW)
+ static void *kbase_tag(void *ptr, u32 tag)
+@@ -51,10 +52,6 @@ static irqreturn_t kbase_job_irq_handler(int irq, void *data)
+ 		return IRQ_NONE;
+ 	}
+ 
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	atomic_set(&kbdev->mmio_disabled, 0);
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-
+ 	val = kbase_reg_read32(kbdev, JOB_CONTROL_ENUM(JOB_IRQ_STATUS));
+ 
+ 	if (!val) {
+@@ -209,8 +206,10 @@ int kbase_set_custom_irq_handler(struct kbase_device *kbdev, irq_handler_t custo
+ 	}
+ 
+ 	/* Release previous handler */
+-	if (kbdev->irqs[irq].irq)
++	if (kbdev->irqs[irq].irq) {
++		irq_update_affinity_hint(kbdev->irqs[irq].irq, NULL);
+ 		free_irq(kbdev->irqs[irq].irq, kbase_tag(kbdev, irq));
++	}
+ 
+ 	/* If a custom handler isn't provided use the default handler */
+ 	if (!handler)
+@@ -395,6 +394,7 @@ static int validate_interrupt(struct kbase_device *const kbdev, u32 tag)
+ 			kbase_reg_write32(kbdev, mask_offset, 0x0);
+ 
+ 			/* release test handler */
++			irq_update_affinity_hint(kbdev->irqs[irq].irq, NULL);
+ 			free_irq(kbdev->irqs[irq].irq, kbase_tag(kbdev, irq));
+ 		}
+ 
+@@ -452,8 +452,15 @@ int kbase_install_interrupts(struct kbase_device *kbdev)
+ {
+ 	u32 i;
+ 
+-	for (i = 0; i < kbdev->nr_irqs; i++) {
+-		const int result = request_irq(
++	if (WARN_ON(kbdev->nr_irqs > ARRAY_SIZE(kbdev->irqs)))
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(kbdev->irqs); i++) {
++		int result;
++
++		if (i >= kbdev->nr_irqs)
++			break;
++		result = request_irq(
+ 			kbdev->irqs[i].irq, kbase_get_interrupt_handler(kbdev, i),
+ 			kbdev->irqs[i].flags | ((kbdev->nr_irqs == 1) ? 0 : IRQF_SHARED),
+ 			dev_name(kbdev->dev), kbase_tag(kbdev, i));
+@@ -462,6 +469,14 @@ int kbase_install_interrupts(struct kbase_device *kbdev)
+ 				kbdev->irqs[i].irq, i);
+ 			goto release;
+ 		}
++		if (padex_core_bind_irq_to_hermes(kbdev->irqs[i].irq)) {
++			dev_err(kbdev->dev,
++				"PaDEx: cannot pin interrupt %u to Hermes core\n",
++				kbdev->irqs[i].irq);
++			irq_update_affinity_hint(kbdev->irqs[i].irq, NULL);
++			free_irq(kbdev->irqs[i].irq, kbase_tag(kbdev, i));
++			goto release;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -471,8 +486,10 @@ release:
+ 		dev_err(kbdev->dev,
+ 			"CONFIG_SPARSE_IRQ enabled - is the interrupt number correct for this config?\n");
+ 
+-	while (i-- > 0)
++	while (i-- > 0) {
++		padex_core_unbind_irq_from_hermes(kbdev->irqs[i].irq);
+ 		free_irq(kbdev->irqs[i].irq, kbase_tag(kbdev, i));
++	}
+ 
+ 	return -EINVAL;
+ }
+@@ -482,8 +499,10 @@ void kbase_release_interrupts(struct kbase_device *kbdev)
+ 	u32 i;
+ 
+ 	for (i = 0; i < kbdev->nr_irqs; i++) {
+-		if (kbdev->irqs[i].irq)
++		if (kbdev->irqs[i].irq) {
++			padex_core_unbind_irq_from_hermes(kbdev->irqs[i].irq);
+ 			free_irq(kbdev->irqs[i].irq, kbase_tag(kbdev, i));
++		}
+ 	}
+ }
+ 
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_hw.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_hw.c
+index 073ef1f..8c76ccc 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_hw.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_hw.c
+@@ -39,6 +39,9 @@
+ #include <backend/gpu/mali_kbase_irq_internal.h>
+ #include <backend/gpu/mali_kbase_jm_internal.h>
+ #include <mali_kbase_regs_history_debugfs.h>
++#include "../../shadow/shadow_smc_call.h"
++#include "../../shadow/shadow_metrics.h"
++#include "../../shadow/padex_core_mgr.h"
+ 
+ static void kbasep_try_reset_gpu_early_locked(struct kbase_device *kbdev);
+ static u64 kbasep_apply_limited_core_mask(const struct kbase_device *kbdev, const u64 affinity,
+@@ -198,6 +201,9 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
+ 	u32 cfg;
+ 	u64 const jc_head = select_job_chain(katom);
+ 	u64 affinity;
++	u64 submit_ret;
++	u32 submit_status;
++	u32 submit_ticket;
+ 	struct slot_rb *ptr_slot_rb = &kbdev->hwaccess.backend.slot_rb[js];
+ 
+ 	lockdep_assert_held(&kbdev->hwaccess_lock);
+@@ -213,9 +219,57 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
+ 	dev_dbg(kctx->kbdev->dev, "Write JS_HEAD_NEXT 0x%llx for atom %pK\n", jc_head,
+ 		(void *)katom);
+ 
++		{
++			bool was_soft_stopped =
++				!!(katom->atom_flags & KBASE_KATOM_FLAG_BEEN_SOFT_STOPPED);
++
++			submit_ret = shadow_smc_atom_submit_begin_timed(
++				kctx->tgid, (u64)(uintptr_t)kctx,
++				(u64)(uintptr_t)katom, jc_head);
++			submit_status = SHADOW_ATOM_SUBMIT_STATUS(submit_ret);
++			submit_ticket = SHADOW_ATOM_SUBMIT_TICKET(submit_ret);
++
++			if (submit_status == SHADOW_ATOM_SUBMIT_QUEUED) {
++				if (was_soft_stopped)
++					shadow_metrics_record_softstop_resubmit(false);
++				return -EAGAIN;
++			}
++
++			if (submit_status != SHADOW_ATOM_SUBMIT_GRANTED) {
++				katom->will_fail_event_code = BASE_JD_EVENT_JOB_INVALID;
++				dev_err(kbdev->dev,
++					"PaDEx: atom admission denied for pid %d atom %pK jc 0x%llx\n",
++				kctx->tgid, (void *)katom, jc_head);
++				return -EPERM;
++			}
++
++			if (was_soft_stopped)
++				shadow_metrics_record_softstop_resubmit(true);
++
++			kbasep_padex_atom_set_owner(katom, submit_ticket, jc_head);
++		}
++
++	{
++		int sig_ok;
++
++		sig_ok = shadow_smc_check_sig_timed(kctx->tgid,
++						    katom->padex_job_token);
++		if (!sig_ok) {
++			katom->will_fail_event_code = BASE_JD_EVENT_JOB_INVALID;
++			shadow_smc_atom_abort_timed(katom->padex_ticket,
++						    SHADOW_ATOM_ABORT_SIGNATURE);
++			kbasep_padex_atom_clear_state(katom);
++			dev_err(kbdev->dev,
++				"PaDEx: signature check FAILED for pid %d token 0x%llx jc 0x%llx\n",
++				kctx->tgid, katom->padex_job_token, jc_head);
++			return -EPERM;
++		}
++	}
++
+ 	kbase_reg_write64(kbdev, JOB_SLOT_OFFSET(js, HEAD_NEXT), jc_head);
++	katom->padex_submit_ns = ktime_get_raw_ns();
+ 
+-	affinity = kbase_job_write_affinity(kbdev, katom->core_req, js, kctx->limited_core_mask);
++	affinity = kbase_job_write_affinity(kbdev, katom->core_req, js, kctx->limited_core_mask);
+ 
+ 	/* start MMU, medium priority, cache clean/flush on end, clean/flush on
+ 	 * start
+@@ -311,12 +365,8 @@ int kbase_job_hw_submit(struct kbase_device *kbdev, struct kbase_jd_atom *katom,
+ 
+ 	trace_sysgraph_gpu(SGR_SUBMIT, kctx->id, kbase_jd_atom_id(kctx, katom), js);
+ 
+ 	kbase_reg_write32(kbdev, JOB_SLOT_OFFSET(js, COMMAND_NEXT), JS_COMMAND_START); // Start scheduling the job
+ 
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	atomic_set(&kbdev->mmio_disabled, 1);
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-
+ 	return 0;
+ }
+ 
+@@ -582,7 +632,10 @@ void kbasep_job_slot_soft_or_hard_stop_do_action(struct kbase_device *kbdev, uns
+ 	u32 status_reg_before;
+ 	u64 job_in_head_before;
+ 	u32 status_reg_after;
++#endif
++	bool is_soft_stop = (action == JS_COMMAND_SOFT_STOP);
+ 
++#if KBASE_KTRACE_ENABLE
+ 	WARN_ON(action & (~(u32)JS_COMMAND_MASK));
+ 
+ 	/* Check the head pointer */
+@@ -621,6 +674,25 @@ void kbasep_job_slot_soft_or_hard_stop_do_action(struct kbase_device *kbdev, uns
+ 				       JS_COMMAND_HARD_STOP_0;
+ 	}
+ 
++	if (target_katom->padex_owner_granted && target_katom->padex_ticket &&
++	    !target_katom->padex_kill_issued) {
++		u32 kill_reason = is_soft_stop ?
++					  SHADOW_ATOM_KILL_SOFT_STOP :
++					  SHADOW_ATOM_KILL_HARD_STOP;
++		int ret;
++
++		ret = shadow_smc_atom_kill_begin_timed(target_katom->padex_ticket,
++						       kill_reason);
++		if (!ret) {
++			target_katom->padex_kill_issued = 1;
++		} else {
++			dev_warn(kbdev->dev,
++				 "PaDEx: kill begin rejected for atom %pK ticket %u reason %u\n",
++				 (void *)target_katom, target_katom->padex_ticket,
++				 kill_reason);
++		}
++	}
++
+ 	kbase_reg_write32(kbdev, JOB_SLOT_OFFSET(js, COMMAND), action);
+ 
+ #if KBASE_KTRACE_ENABLE
+@@ -740,6 +812,7 @@ void kbase_job_slot_ctx_priority_check_locked(struct kbase_context *kctx,
+ 			if (!stop_sent)
+ 				KBASE_TLSTREAM_TL_ATTRIB_ATOM_PRIORITIZED(kbdev, target_katom);
+ 
++			shadow_metrics_record_job_preempt();
+ 			kbase_job_slot_softstop(kbdev, target_js, slot_katom);
+ 			stop_sent = true;
+ 		}
+@@ -1201,8 +1274,8 @@ static enum hrtimer_restart kbasep_reset_timer_callback(struct hrtimer *timer)
+ 	/* Reset still pending? */
+ 	if (atomic_cmpxchg(&kbdev->hwaccess.backend.reset_gpu, KBASE_RESET_GPU_COMMITTED,
+ 			   KBASE_RESET_GPU_HAPPENING) == KBASE_RESET_GPU_COMMITTED)
+-		queue_work(kbdev->hwaccess.backend.reset_workq,
+-			   &kbdev->hwaccess.backend.reset_work);
++		padex_core_queue_hermes_work(kbdev->hwaccess.backend.reset_workq,
++					     &kbdev->hwaccess.backend.reset_work);
+ 
+ 	return HRTIMER_NORESTART;
+ }
+@@ -1242,7 +1315,8 @@ static void kbasep_try_reset_gpu_early_locked(struct kbase_device *kbdev)
+ 		return;
+ 	}
+ 
+-	queue_work(kbdev->hwaccess.backend.reset_workq, &kbdev->hwaccess.backend.reset_work);
++	padex_core_queue_hermes_work(kbdev->hwaccess.backend.reset_workq,
++				     &kbdev->hwaccess.backend.reset_work);
+ }
+ 
+ static void kbasep_try_reset_gpu_early(struct kbase_device *kbdev)
+@@ -1370,7 +1444,8 @@ int kbase_reset_gpu_silent(struct kbase_device *kbdev)
+ 
+ 	kbase_disjoint_state_up(kbdev);
+ 
+-	queue_work(kbdev->hwaccess.backend.reset_workq, &kbdev->hwaccess.backend.reset_work);
++	padex_core_queue_hermes_work(kbdev->hwaccess.backend.reset_workq,
++				     &kbdev->hwaccess.backend.reset_work);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_rb.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_rb.c
+index ba0e855..c83c0a8 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_rb.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_jm_rb.c
+@@ -39,6 +39,65 @@
+ #include <device/mali_kbase_device.h>
+ #include <backend/gpu/mali_kbase_jm_internal.h>
+ #include <backend/gpu/mali_kbase_pm_internal.h>
++#include <shadow/shadow_smc_call.h>
++
++#define PADEX_TFA_QUERY_RETRY_NS 1000000ULL
++
++static const char *padex_completion_name(u32 completion_code)
++{
++	switch (completion_code) {
++	case BASE_JD_EVENT_DONE:
++		return "DONE";
++	case BASE_JD_EVENT_STOPPED:
++		return "STOPPED";
++	case BASE_JD_EVENT_TERMINATED:
++		return "TERMINATED";
++	case BASE_JD_EVENT_JOB_CANCELLED:
++		return "JOB_CANCELLED";
++	case BASE_JD_EVENT_JOB_INVALID:
++		return "JOB_INVALID";
++	case BASE_JD_EVENT_NOT_STARTED:
++		return "NOT_STARTED";
++	default:
++		return kbase_gpu_exception_name(completion_code);
++	}
++}
++
++static void padex_release_atom_ownership(struct kbase_jd_atom *katom, bool completed,
++					 u32 code)
++{
++	if (!katom->padex_owner_granted || katom->padex_ticket == 0U)
++		return;
++
++	if (completed)
++		shadow_smc_atom_finish_timed(katom->padex_ticket, code);
++	else
++		shadow_smc_atom_abort_timed(katom->padex_ticket, code);
++
++	kbasep_padex_atom_clear_state(katom);
++}
++
++static void padex_release_soft_stopped_ownership(struct kbase_jd_atom *katom)
++{
++	if (!katom->padex_owner_granted || katom->padex_ticket == 0U)
++		return;
++
++	shadow_smc_atom_abort_timed(katom->padex_ticket,
++				    SHADOW_ATOM_ABORT_SOFT_STOP);
++	kbasep_padex_atom_clear_state(katom);
++	shadow_metrics_record_softstop_owner_release();
++}
++
++static void padex_cancel_pending_ownership(struct kbase_jd_atom *katom)
++{
++	if (katom->padex_owner_granted || katom->padex_ticket != 0U)
++		return;
++
++	katom->padex_query_ready_after_ns = 0;
++	shadow_smc_atom_cancel_pending_timed(katom->kctx->tgid,
++					     (u64)(uintptr_t)katom->kctx,
++					     (u64)(uintptr_t)katom);
++}
+ 
+ /**
+  * SLOT_RB_EMPTY - Return whether the specified ringbuffer is empty.
+@@ -159,6 +218,29 @@ bool kbase_gpu_atoms_submitted_any(struct kbase_device *kbdev)
+ 	return false;
+ }
+ 
++static bool padex_should_query_pending_grant(struct kbase_device *kbdev,
++					     struct kbase_jd_atom *katom,
++					     u64 *now_ns)
++{
++	u64 query_ns;
++
++	lockdep_assert_held(&kbdev->hwaccess_lock);
++
++	if (!kbase_gpu_atoms_submitted_any(kbdev)) {
++		*now_ns = 0;
++		return true;
++	}
++
++	query_ns = ktime_get_raw_ns();
++	*now_ns = query_ns;
++
++	if (katom->padex_query_ready_after_ns != 0 &&
++	    query_ns < katom->padex_query_ready_after_ns)
++		return false;
++
++	return true;
++}
++
+ u32 kbase_backend_nr_atoms_submitted(struct kbase_device *kbdev, unsigned int js)
+ {
+ 	u32 nr = 0;
+@@ -365,6 +447,8 @@ static void kbase_gpu_release_atom(struct kbase_device *kbdev, struct kbase_jd_a
+ 	case KBASE_ATOM_GPU_RB_READY:
+ 		/* ***FALLTHROUGH: TRANSITION TO LOWER STATE*** */
+ 		fallthrough;
++	case KBASE_ATOM_GPU_RB_WAITING_TFA_GRANT:
++		fallthrough;
+ 	case KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE:
+ 		break;
+ 
+@@ -452,6 +536,8 @@ static void kbase_gpu_mark_atom_for_return(struct kbase_device *kbdev, struct kb
+ {
+ 	lockdep_assert_held(&kbdev->hwaccess_lock);
+ 
++	padex_cancel_pending_ownership(katom);
++
+ 	KBASE_KTRACE_ADD_JM_SLOT_INFO(kbdev, JM_MARK_FOR_RETURN_TO_JS, katom->kctx, katom,
+ 				      katom->jc, katom->slot_nr, katom->event_code);
+ 	kbase_gpu_release_atom(kbdev, katom, NULL);
+@@ -889,19 +975,21 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
+ 			if (!katom[idx])
+ 				continue;
+ 
++
+ 			switch (katom[idx]->gpu_rb_state) {
+ 			case KBASE_ATOM_GPU_RB_NOT_IN_SLOT_RB:
+ 				/* Should be impossible */
+ 				WARN(1, "Attempting to update atom not in ringbuffer\n");
+ 				break;
+ 
+-			case KBASE_ATOM_GPU_RB_WAITING_BLOCKED:
++			case KBASE_ATOM_GPU_RB_WAITING_BLOCKED:
+ 				if (kbase_js_atom_blocked_on_x_dep(katom[idx]))
+ 					break;
+ 
+ 				katom[idx]->gpu_rb_state =
+ 					KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_PREV;
+ 
++
+ 				/* ***TRANSITION TO HIGHER STATE*** */
+ 				fallthrough;
+ 			case KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_PREV:
+@@ -919,6 +1007,7 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
+ 				katom[idx]->gpu_rb_state =
+ 					KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_TRANSITION;
+ 
++
+ 				/* ***TRANSITION TO HIGHER STATE*** */
+ 				fallthrough;
+ 			case KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_TRANSITION:
+@@ -951,9 +1040,11 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
+ 				katom[idx]->gpu_rb_state =
+ 					KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE;
+ 
++
+ 				/* ***TRANSITION TO HIGHER STATE*** */
+ 				fallthrough;
+ 			case KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE:
++
+ 				if (katom[idx]->will_fail_event_code) {
+ 					kbase_gpu_mark_atom_for_return(kbdev, katom[idx]);
+ 					/* Set EVENT_DONE so this atom will be
+@@ -974,11 +1065,49 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
+ 
+ 				cores_ready = kbase_pm_cores_requested(kbdev, true);
+ 
+-				if (!cores_ready)
++				if (!cores_ready)
+ 					break;
+ 
+ 				katom[idx]->gpu_rb_state = KBASE_ATOM_GPU_RB_READY;
+ 
++
++				fallthrough;
++			case KBASE_ATOM_GPU_RB_WAITING_TFA_GRANT:
++				if (katom[idx]->gpu_rb_state ==
++				    KBASE_ATOM_GPU_RB_WAITING_TFA_GRANT) {
++					u64 query_ns;
++					u64 ready_ret;
++					u32 ready_status;
++
++					if (!padex_should_query_pending_grant(
++						    kbdev, katom[idx], &query_ns))
++						break;
++
++					ready_ret = shadow_smc_atom_query_ready_timed(
++						katom[idx]->kctx->tgid,
++						(u64)(uintptr_t)katom[idx]->kctx,
++						(u64)(uintptr_t)katom[idx]);
++					ready_status = SHADOW_ATOM_SUBMIT_STATUS(ready_ret);
++					if (ready_status == SHADOW_ATOM_SUBMIT_QUEUED) {
++						if (query_ns != 0)
++							katom[idx]->padex_query_ready_after_ns =
++								query_ns + PADEX_TFA_QUERY_RETRY_NS;
++						break;
++					}
++					if (ready_status != SHADOW_ATOM_SUBMIT_GRANTED) {
++						katom[idx]->padex_query_ready_after_ns = 0;
++						padex_cancel_pending_ownership(katom[idx]);
++						katom[idx]->will_fail_event_code =
++							BASE_JD_EVENT_JOB_INVALID;
++						katom[idx]->gpu_rb_state =
++							KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE;
++						break;
++					}
++
++					katom[idx]->padex_query_ready_after_ns = 0;
++					katom[idx]->gpu_rb_state = KBASE_ATOM_GPU_RB_READY;
++				}
++
+ 				/* ***TRANSITION TO HIGHER STATE*** */
+ 				fallthrough;
+ 			case KBASE_ATOM_GPU_RB_READY:
+@@ -1044,6 +1173,15 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
+ 					if (katom[idx]->core_req & BASE_JD_REQ_PERMON)
+ 						kbase_pm_release_gpu_cycle_counter_nolock(kbdev);
+ 
++					if (katom[idx]->will_fail_event_code) {
++						katom[idx]->gpu_rb_state =
++							KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE;
++					} else {
++						katom[idx]->padex_query_ready_after_ns =
++							ktime_get_raw_ns() + PADEX_TFA_QUERY_RETRY_NS;
++						katom[idx]->gpu_rb_state =
++							KBASE_ATOM_GPU_RB_WAITING_TFA_GRANT;
++					}
+ 					break;
+ 				}
+ 
+@@ -1340,7 +1478,19 @@ void kbase_gpu_complete_hw(struct kbase_device *kbdev, unsigned int js, u32 comp
+ 	if (katom->event_code != BASE_JD_EVENT_JOB_CANCELLED)
+ 		katom->event_code = (enum base_jd_event_code)completion_code;
+ 
+-		/* Complete the job, and start new ones
++	{
++		u64 end_ns;
++
++		if (end_timestamp)
++			end_ns = ktime_to_ns(*end_timestamp);
++		else
++			end_ns = ktime_get_raw_ns();
++
++		katom->padex_submit_ns = 0;
++		katom->padex_submit_jc = 0;
++		katom->padex_query_ready_after_ns = 0;
++	}
++
+ 	 *
+ 	 * Also defer remaining work onto the workqueue:
+ 	 * - Re-queue Soft-stopped jobs
+@@ -1373,10 +1523,20 @@ void kbase_gpu_complete_hw(struct kbase_device *kbdev, unsigned int js, u32 comp
+ 	if (kbdev->serialize_jobs & KBASE_SERIALIZE_RESET)
+ 		kbase_reset_gpu_silent(kbdev);
+ 
++	if (completion_code == BASE_JD_EVENT_STOPPED) {
++		shadow_metrics_record_softstop_complete();
++		padex_release_soft_stopped_ownership(katom);
++	}
++
+ 	if (completion_code == BASE_JD_EVENT_STOPPED)
+ 		katom = kbase_jm_return_atom_to_js(kbdev, katom);
+-	else
++	else {
++		if (completion_code == BASE_JD_EVENT_DONE)
++			padex_release_atom_ownership(katom, true, completion_code);
++		else
++			padex_release_atom_ownership(katom, false, completion_code);
+ 		katom = kbase_jm_complete(kbdev, katom, end_timestamp);
++	}
+ 
+ 	if (katom) {
+ 		dev_dbg(kbdev->dev, "Cross-slot dependency %pK has become runnable.\n",
+@@ -1431,6 +1591,24 @@ void kbase_backend_reset(struct kbase_device *kbdev, ktime_t *end_timestamp)
+ 			    !kbase_ctx_flag(katom->kctx, KCTX_DYING))
+ 				keep_in_jm_rb = true;
+ 
++			if (!keep_in_jm_rb && katom->padex_owner_granted &&
++			    katom->padex_ticket != 0U) {
++				int ret;
++
++				ret = shadow_smc_atom_kill_begin_timed(
++					katom->padex_ticket,
++					SHADOW_ATOM_KILL_RESET);
++				if (!ret) {
++					katom->padex_kill_issued = 1;
++				} else {
++					dev_warn(kbdev->dev,
++						 "PaDEx: reset kill begin rejected for atom %pK ticket %u\n",
++						 (void *)katom, katom->padex_ticket);
++				}
++			} else if (!keep_in_jm_rb) {
++				padex_cancel_pending_ownership(katom);
++			}
++
+ 			kbase_gpu_release_atom(kbdev, katom, NULL);
+ 
+ 			/*
+@@ -1454,6 +1632,8 @@ void kbase_backend_reset(struct kbase_device *kbdev, ktime_t *end_timestamp)
+ 			 */
+ 			kbase_gpu_dequeue_atom(kbdev, js, NULL);
+ 			katom->event_code = BASE_JD_EVENT_JOB_CANCELLED;
++			padex_release_atom_ownership(katom, false,
++						     SHADOW_ATOM_KILL_RESET);
+ 			kbase_jm_complete(kbdev, katom, end_timestamp);
+ 		}
+ 
+@@ -1557,8 +1737,6 @@ bool kbase_backend_soft_hard_stop_slot(struct kbase_device *kbdev, struct kbase_
+ 	int stop_x_dep_idx0 = -1, stop_x_dep_idx1 = -1;
+ 	int prio_idx0 = 0, prio_idx1 = 0;
+ 
+-	// printk("kbase_backend_soft_hard_stop_slot: kctx @ 0x%llx, js @ 0x%llx, katom @ 0x%llx\n", (uint64_t) kctx, (uint64_t) js, (uint64_t) katom);
+-
+ 	lockdep_assert_held(&kbdev->hwaccess_lock);
+ 
+ 	katom_idx0 = kbase_gpu_inspect(kbdev, js, 0);
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_js_backend.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_js_backend.c
+index 2afc06a..1e07047 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_js_backend.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_js_backend.c
+@@ -28,6 +28,7 @@
+ #include <mali_kbase_reset_gpu.h>
+ #include <backend/gpu/mali_kbase_jm_internal.h>
+ #include <backend/gpu/mali_kbase_js_internal.h>
++#include <shadow/shadow_metrics.h>
+ #if IS_ENABLED(CONFIG_MALI_TRACE_POWER_GPU_WORK_PERIOD)
+ #include <mali_kbase_gpu_metrics.h>
+ #endif
+@@ -159,6 +160,7 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
+ 					    disjoint_threshold)
+ 						softstop_flags |= JS_COMMAND_SW_CAUSES_DISJOINT;
+ 
++					shadow_metrics_record_sched_softstop();
+ 					kbase_job_slot_softstop_swflags(kbdev, s, atom,
+ 									softstop_flags);
+ #endif
+@@ -169,12 +171,13 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
+ 					 * now. Hard stop the slot.
+ 					 */
+ #if !KBASE_DISABLE_SCHEDULING_HARD_STOPS
+-					u32 ms = js_devdata->scheduling_period_ns / 1000000u;
+-					dev_warn(
+-						kbdev->dev,
+-						"JS: Job Hard-Stopped (took more than %u ticks at %u ms/tick)",
+-						ticks, ms);
+-					kbase_job_slot_hardstop(atom->kctx, s, atom);
++						u32 ms = js_devdata->scheduling_period_ns / 1000000u;
++						dev_warn(
++							kbdev->dev,
++							"JS: Job Hard-Stopped (took more than %u ticks at %u ms/tick)",
++							ticks, ms);
++						shadow_metrics_record_sched_hardstop();
++						kbase_job_slot_hardstop(atom->kctx, s, atom);
+ #endif
+ 				} else if (ticks == gpu_reset_ticks) {
+ 					/* Job has been scheduled for at least
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_backend.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_backend.c
+index 801db54..68472b3 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_backend.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_backend.c
+@@ -129,7 +129,7 @@ int kbase_hwaccess_pm_init(struct kbase_device *kbdev)
+ 	mutex_init(&kbdev->pm.lock);
+ 
+ 	kbdev->pm.backend.gpu_poweroff_wait_wq =
+-		alloc_workqueue("kbase_pm_poweroff_wait", WQ_HIGHPRI | WQ_UNBOUND, 1);
++		alloc_workqueue("kbase_pm_poweroff_wait", WQ_HIGHPRI, 1);
+ 	if (!kbdev->pm.backend.gpu_poweroff_wait_wq)
+ 		return -ENOMEM;
+ 
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
+index 7bbfef8..b1010b0 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
+@@ -57,6 +57,9 @@
+ 
+ #include <linux/of.h>
+ 
++#include <shadow/shadow_smc_call.h>
++#include <shadow/padex_core_mgr.h>
++
+ #ifdef CONFIG_MALI_CORESTACK
+ bool corestack_driver_control = true;
+ #else
+@@ -658,7 +661,7 @@ static void kbase_pm_control_gpu_clock(struct kbase_device *kbdev)
+ 
+ 	lockdep_assert_held(&kbdev->hwaccess_lock);
+ 
+-	queue_work(system_wq, &backend->gpu_clock_control_work);
++	padex_core_schedule_hermes_work(&backend->gpu_clock_control_work);
+ }
+ 
+ #if MALI_USE_CSF
+@@ -1049,7 +1052,8 @@ static int kbase_pm_mcu_update_state(struct kbase_device *kbdev)
+ 		case KBASE_MCU_HCTL_CORES_DOWN_SCALE_NOTIFY_PEND:
+ 			if (kbase_csf_firmware_core_attr_updated(kbdev)) {
+ 				/* wait in queue until cores idle */
+-				queue_work(backend->core_idle_wq, &backend->core_idle_work);
++				padex_core_queue_hermes_work(backend->core_idle_wq,
++							     &backend->core_idle_work);
+ 				backend->mcu_state = KBASE_MCU_HCTL_CORE_INACTIVE_PEND;
+ 			}
+ 			break;
+@@ -1768,8 +1772,9 @@ static int kbase_pm_l2_update_state(struct kbase_device *kbdev)
+ 	if (kbdev->pm.backend.invoke_poweroff_wait_wq_when_l2_off &&
+ 	    backend->l2_state == KBASE_L2_OFF) {
+ 		kbdev->pm.backend.invoke_poweroff_wait_wq_when_l2_off = false;
+-		queue_work(kbdev->pm.backend.gpu_poweroff_wait_wq,
+-			   &kbdev->pm.backend.gpu_poweroff_wait_work);
++		padex_core_queue_hermes_work(
++			kbdev->pm.backend.gpu_poweroff_wait_wq,
++			&kbdev->pm.backend.gpu_poweroff_wait_work);
+ 	}
+ 
+ 	return 0;
+@@ -1829,7 +1834,7 @@ static void shader_poweroff_timer_queue_cancel(struct kbase_device *kbdev)
+ 
+ 	if (hrtimer_active(&stt->timer) && !stt->cancel_queued) {
+ 		stt->cancel_queued = true;
+-		queue_work(stt->wq, &stt->work);
++		padex_core_queue_hermes_work(stt->wq, &stt->work);
+ 	}
+ }
+ 
+@@ -2335,7 +2340,7 @@ int kbase_pm_state_machine_init(struct kbase_device *kbdev)
+ {
+ 	struct kbasep_pm_tick_timer_state *stt = &kbdev->pm.backend.shader_tick_timer;
+ 
+-	stt->wq = alloc_workqueue("kbase_pm_shader_poweroff", WQ_HIGHPRI | WQ_UNBOUND, 1);
++	stt->wq = alloc_workqueue("kbase_pm_shader_poweroff", WQ_HIGHPRI, 1);
+ 	if (!stt->wq)
+ 		return -ENOMEM;
+ 
+@@ -2349,7 +2354,7 @@ int kbase_pm_state_machine_init(struct kbase_device *kbdev)
+ 
+ #if MALI_USE_CSF
+ 
+-	kbdev->pm.backend.core_idle_wq = alloc_workqueue("coreoff_wq", WQ_HIGHPRI | WQ_UNBOUND, 1);
++	kbdev->pm.backend.core_idle_wq = alloc_workqueue("coreoff_wq", WQ_HIGHPRI, 1);
+ 	if (!kbdev->pm.backend.core_idle_wq) {
+ 		destroy_workqueue(stt->wq);
+ 		return -ENOMEM;
+diff --git a/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c b/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
+index 1bf5f9b..092c494 100644
+--- a/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
++++ b/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_csf.c
+@@ -29,6 +29,7 @@
+ #include <mali_kbase_mem_linux.h>
+ #include <mali_kbase_mem_pool_group.h>
+ #include <mmu/mali_kbase_mmu.h>
++#include <shadow/shadow_gpu_mmio.h>
+ #include <tl/mali_kbase_timeline.h>
+ #include <mali_kbase_ctx_sched.h>
+ 
+@@ -85,10 +86,22 @@ static void kbase_context_free(struct kbase_context *kctx)
+ 	vfree(kctx);
+ }
+ 
++static int kbase_context_shadow_mmio_init(struct kbase_context *kctx)
++{
++	return kbase_shadow_mmio_init_kctx(kctx);
++}
++
++static void kbase_context_shadow_mmio_term(struct kbase_context *kctx)
++{
++	kbase_shadow_mmio_term_kctx(kctx);
++}
++
+ static const struct kbase_context_init context_init[] = {
+ 	{ NULL, kbase_context_free, NULL },
+ 	{ kbase_context_common_init, kbase_context_common_term,
+ 	  "Common context initialization failed" },
++	{ kbase_context_shadow_mmio_init, kbase_context_shadow_mmio_term,
++	  "Shadow MMIO initialization failed" },
+ 	{ kbase_context_mem_pool_group_init, kbase_context_mem_pool_group_term,
+ 	  "Memory pool group initialization failed" },
+ 	{ kbase_mem_evictable_init, kbase_mem_evictable_deinit,
+diff --git a/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_jm.c b/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_jm.c
+index f2eefe9..fe55e57 100644
+--- a/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_jm.c
++++ b/drivers/gpu/arm/midgard/context/backend/mali_kbase_context_jm.c
+@@ -31,6 +31,7 @@
+ #include <mali_kbase_mem_linux.h>
+ #include <mali_kbase_mem_pool_group.h>
+ #include <mmu/mali_kbase_mmu.h>
++#include <shadow/shadow_gpu_mmio.h>
+ #include <tl/mali_kbase_timeline.h>
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+@@ -124,10 +125,22 @@ static void kbase_context_free(struct kbase_context *kctx)
+ 	vfree(kctx);
+ }
+ 
++static int kbase_context_shadow_mmio_init(struct kbase_context *kctx)
++{
++	return kbase_shadow_mmio_init_kctx(kctx);
++}
++
++static void kbase_context_shadow_mmio_term(struct kbase_context *kctx)
++{
++	kbase_shadow_mmio_term_kctx(kctx);
++}
++
+ static const struct kbase_context_init context_init[] = {
+ 	{ NULL, kbase_context_free, NULL },
+ 	{ kbase_context_common_init, kbase_context_common_term,
+ 	  "Common context initialization failed" },
++	{ kbase_context_shadow_mmio_init, kbase_context_shadow_mmio_term,
++	  "Shadow MMIO initialization failed" },
+ 	{ kbase_context_mem_pool_group_init, kbase_context_mem_pool_group_term,
+ 	  "Memory pool group initialization failed" },
+ 	{ kbase_mem_evictable_init, kbase_mem_evictable_deinit,
+@@ -166,6 +179,44 @@ static void kbase_context_term_partial(struct kbase_context *kctx, unsigned int
+ 	}
+ }
+ 
++static bool kbase_context_take_sync_only_pm_ref(struct kbase_context *kctx)
++{
++	struct kbase_device *kbdev = kctx->kbdev;
++
++	for (;;) {
++		mutex_lock(&kbdev->pm.lock);
++		if (kbase_pm_is_suspending(kbdev)) {
++			mutex_unlock(&kbdev->pm.lock);
++			wait_event(kbdev->pm.resume_wait, !kbase_pm_is_suspending(kbdev));
++			continue;
++		}
++		if (kbase_pm_is_resuming(kbdev)) {
++			mutex_unlock(&kbdev->pm.lock);
++			wait_event(kbdev->pm.resume_wait, !kbase_pm_is_resuming(kbdev));
++			continue;
++		}
++		if (kbdev->pm.active_count == 0) {
++			kbdev->pm.active_count++;
++			mutex_unlock(&kbdev->pm.lock);
++			return true;
++		}
++		mutex_unlock(&kbdev->pm.lock);
++		return false;
++	}
++}
++
++static void kbase_context_put_sync_only_pm_ref(struct kbase_device *kbdev)
++{
++	int c;
++
++	mutex_lock(&kbdev->pm.lock);
++	c = --kbdev->pm.active_count;
++	WARN_ON(c < 0);
++	if (c == 0)
++		wake_up(&kbdev->pm.zero_active_count_wait);
++	mutex_unlock(&kbdev->pm.lock);
++}
++
+ struct kbase_context *kbase_create_context(struct kbase_device *kbdev, bool is_compat,
+ 					   base_context_create_flags const flags,
+ 					   unsigned long const api_version,
+@@ -224,6 +275,7 @@ KBASE_EXPORT_SYMBOL(kbase_create_context);
+ void kbase_destroy_context(struct kbase_context *kctx)
+ {
+ 	struct kbase_device *kbdev;
++	bool sync_only_pm_ref = false;
+ 
+ 	if (WARN_ON(!kctx))
+ 		return;
+@@ -232,7 +284,6 @@ void kbase_destroy_context(struct kbase_context *kctx)
+ 	if (WARN_ON(!kbdev))
+ 		return;
+ 
+-		/* Context termination could happen whilst the system suspend of
+ 	 * the GPU device is ongoing or has completed. It has been seen on
+ 	 * Customer side that a hang could occur if context termination is
+ 	 * not blocked until the resume of GPU device.
+@@ -240,10 +291,12 @@ void kbase_destroy_context(struct kbase_context *kctx)
+ #ifdef CONFIG_MALI_ARBITER_SUPPORT
+ 	atomic_inc(&kbdev->pm.gpu_users_waiting);
+ #endif /* CONFIG_MALI_ARBITER_SUPPORT */
+-	while (kbase_pm_context_active_handle_suspend(kbdev,
+-						      KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE)) {
+-		dev_dbg(kbdev->dev, "Suspend in progress when destroying context");
+-		wait_event(kbdev->pm.resume_wait, !kbase_pm_is_suspending(kbdev));
++	sync_only_pm_ref = kbase_context_take_sync_only_pm_ref(kctx);
++	if (!sync_only_pm_ref) {
++		while (kbase_pm_context_active_handle_suspend(
++				kbdev, KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE)) {
++			wait_event(kbdev->pm.resume_wait, !kbase_pm_is_suspending(kbdev));
++		}
+ 	}
+ 
+ 	/* Have synchronized against the System suspend and incremented the
+@@ -254,16 +307,22 @@ void kbase_destroy_context(struct kbase_context *kctx)
+ 	 * So wait for the System resume callback to also complete as we want to
+ 	 * avoid context termination during System resume also.
+ 	 */
+-	wait_event(kbdev->pm.resume_wait, !kbase_pm_is_resuming(kbdev));
++	if (!sync_only_pm_ref) {
++		while (kbase_pm_is_resuming(kbdev)) {
++			wait_event(kbdev->pm.resume_wait, !kbase_pm_is_resuming(kbdev));
++		}
++	}
+ 
+ #ifdef CONFIG_MALI_ARBITER_SUPPORT
+ 	atomic_dec(&kbdev->pm.gpu_users_waiting);
+ #endif /* CONFIG_MALI_ARBITER_SUPPORT */
+ 
+ 	kbase_mem_pool_group_mark_dying(&kctx->mem_pools);
+-
+ 	kbase_context_term_partial(kctx, ARRAY_SIZE(context_init));
+ 
+-	kbase_pm_context_idle(kbdev);
++	if (sync_only_pm_ref)
++		kbase_context_put_sync_only_pm_ref(kbdev);
++	else
++		kbase_pm_context_idle(kbdev);
+ }
+ KBASE_EXPORT_SYMBOL(kbase_destroy_context);
+diff --git a/drivers/gpu/arm/midgard/context/mali_kbase_context.c b/drivers/gpu/arm/midgard/context/mali_kbase_context.c
+index c9a0cb9..2161aae 100644
+--- a/drivers/gpu/arm/midgard/context/mali_kbase_context.c
++++ b/drivers/gpu/arm/midgard/context/mali_kbase_context.c
+@@ -294,8 +294,15 @@ void kbase_context_common_term(struct kbase_context *kctx)
+ 
+ int kbase_context_mem_pool_group_init(struct kbase_context *kctx)
+ {
+-	return kbase_mem_pool_group_init(&kctx->mem_pools, kctx->kbdev,
++	int err;
++
++	err = kbase_mem_pool_group_init(&kctx->mem_pools, kctx->kbdev,
+ 					 &kctx->kbdev->mem_pool_defaults, &kctx->kbdev->mem_pools);
++	if (!err)
++		kbase_mem_pool_group_set_padex_handle(&kctx->mem_pools,
++						 kctx->padex_context_handle);
++
++	return err;
+ }
+ 
+ void kbase_context_mem_pool_group_term(struct kbase_context *kctx)
+diff --git a/drivers/gpu/arm/midgard/debug/backend/mali_kbase_debug_ktrace_codes_jm.h b/drivers/gpu/arm/midgard/debug/backend/mali_kbase_debug_ktrace_codes_jm.h
+index 14dcc26..0f65734 100644
+--- a/drivers/gpu/arm/midgard/debug/backend/mali_kbase_debug_ktrace_codes_jm.h
++++ b/drivers/gpu/arm/midgard/debug/backend/mali_kbase_debug_ktrace_codes_jm.h
+@@ -40,11 +40,9 @@
+ int dummy_array[] = {
+ #endif
+ 
+-/*
+ 	 * Job Slot management events
+ 	 */
+-/* info_val==irq rawstat at start */
+-KBASE_KTRACE_CODE_MAKE_CODE(JM_IRQ),
++	KBASE_KTRACE_CODE_MAKE_CODE(JM_IRQ),
+ 	/* info_val==jobs processed */
+ 	KBASE_KTRACE_CODE_MAKE_CODE(JM_IRQ_END),
+ 	/* In the following:
+diff --git a/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_jm.c b/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_jm.c
+index f971b3b..14e646f 100644
+--- a/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_jm.c
++++ b/drivers/gpu/arm/midgard/device/backend/mali_kbase_device_hw_jm.c
+@@ -52,6 +52,7 @@ static void kbase_report_gpu_fault(struct kbase_device *kbdev, int multiple)
+ 
+ void kbase_gpu_interrupt(struct kbase_device *kbdev, u32 val)
+ {
++
+ 	KBASE_KTRACE_ADD(kbdev, CORE_GPU_IRQ, NULL, val);
+ 	if (val & GPU_FAULT)
+ 		kbase_report_gpu_fault(kbdev, val & MULTIPLE_GPU_FAULTS);
+diff --git a/drivers/gpu/arm/midgard/device/mali_kbase_device.c b/drivers/gpu/arm/midgard/device/mali_kbase_device.c
+index fe521a3..102b40d 100644
+--- a/drivers/gpu/arm/midgard/device/mali_kbase_device.c
++++ b/drivers/gpu/arm/midgard/device/mali_kbase_device.c
+@@ -339,10 +339,6 @@ int kbase_device_misc_init(struct kbase_device *const kbdev)
+ 	atomic_set(&kbdev->fence_signal_timeout_enabled, 1);
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	atomic_set(&kbdev->mmio_disabled, 0);
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-
+ 	return 0;
+ 
+ term_as:
+diff --git a/drivers/gpu/arm/midgard/hw_access/backend/mali_kbase_hw_access_real_hw.c b/drivers/gpu/arm/midgard/hw_access/backend/mali_kbase_hw_access_real_hw.c
+index b8176d0..64347bc 100644
+--- a/drivers/gpu/arm/midgard/hw_access/backend/mali_kbase_hw_access_real_hw.c
++++ b/drivers/gpu/arm/midgard/hw_access/backend/mali_kbase_hw_access_real_hw.c
+@@ -21,244 +21,331 @@
+ 
+ #include <linux/io.h>
+ #include <linux/types.h>
++#include <linux/spinlock.h>
++#include <linux/slab.h>
++#include <linux/list.h>
+ 
+ #include <mali_kbase.h>
+ #include <hw_access/mali_kbase_hw_access.h>
+ #include <linux/mali_hw_access.h>
+ 
+ #include <hw_access/mali_kbase_hw_access_regmap_legacy.h>
++#include <shadow/shadow_smc_call.h>
++#include <shadow/shadow_gpu_mmio.h>
++#include <shadow/shadow_debug.h>
++#include <shadow/padex_core_mgr.h>
+ 
+-#define DEBUG_REG_ACCESS 0
++uint32_t shadow_initialized = 0;
+ 
+-#if DEBUG_REG_ACCESS
+-static char *get_mmio_name(int reg_idx)
++struct shadow_as_state {
++	u64 transtab;
++	u64 memattr;
++	u64 lockaddr;
++	u64 transcfg;
++};
++
++#define SHADOW_AS_SLOTS 16
++
++struct shadow_mmio_entry {
++	pid_t pid;
++	u64 reg_base;
++	struct shadow_as_state as_state[SHADOW_AS_SLOTS];
++	struct list_head list;
++};
++
++static LIST_HEAD(shadow_mmio_list);
++static DEFINE_SPINLOCK(shadow_mmio_lock);
++
++static u64 shadow_mmio_find(pid_t pid)
+ {
++	struct shadow_mmio_entry *entry;
++	u64 reg_base = 0;
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry(entry, &shadow_mmio_list, list) {
++		if (entry->pid == pid) {
++			reg_base = entry->reg_base;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++
++	return reg_base;
++}
+ 
+-    switch (reg_idx)
+-    {
+-	// GPU_CONTROL_REG
+-    case GPU_CONTROL_REG(GPU_ID):
+-        return "GPU_ID";
+-	case GPU_CONTROL_REG(GPU_STATUS):
+-		return "GPU_STATUS";
+-	case GPU_CONTROL_REG(GPU_IRQ_MASK):
+-		return "GPU_IRQ_MASK";
+-	case GPU_CONTROL_REG(GPU_IRQ_CLEAR):
+-		return "GPU_IRQ_CLEAR";
+-	case GPU_CONTROL_REG(GPU_COMMAND):
+-		return "GPU_COMMAND";
+-	case GPU_CONTROL_REG(GPU_IRQ_STATUS):
+-		return "GPU_IRQ_STATUS";
+-	case GPU_CONTROL_REG(SHADER_CONFIG):
+-		return "SHADER_CONFIG";
+-	case GPU_CONTROL_REG(TILER_CONFIG):
+-		return "TILER_CONFIG";
+-	case GPU_CONTROL_REG(L2_MMU_CONFIG):
+-		return "L2_MMU_CONFIG";
+-	case GPU_CONTROL_REG(JM_CONFIG):
+-		return "JM_CONFIG";
+-	case GPU_CONTROL_REG(PRFCNT_CONFIG):
+-		return "PRFCNT_CONFIG";
+-	case GPU_CONTROL_REG(COHERENCY_ENABLE):
+-		return "COHERENCY_ENABLE";
+-	case GPU_CONTROL_REG(L2_PWRON_LO):
+-		return "L2_PWRON";
+-	case GPU_CONTROL_REG(L2_PWROFF_LO):
+-		return "L2_PWROFF";
+-	case GPU_CONTROL_REG(L2_PWRTRANS_LO):
+-		return "L2_PWRTRANS";
+-	case GPU_CONTROL_REG(L2_READY_LO):
+-		return "L2_READY";
+-	case GPU_CONTROL_REG(TILER_PWRON_LO):
+-		return "TILER_PWRON";
+-	case GPU_CONTROL_REG(TILER_PWROFF_LO):
+-		return "TILER_PWROFF";
+-	case GPU_CONTROL_REG(TILER_PWRTRANS_LO):
+-		return "TILER_PWRTRANS";
+-	case GPU_CONTROL_REG(TILER_READY_LO):
+-		return "TILER_READY";
+-	case GPU_CONTROL_REG(SHADER_PWRON_LO):
+-		return "SHADER_PWRON";
+-	case GPU_CONTROL_REG(SHADER_PWROFF_LO):
+-		return "SHADER_PWROFF";
+-	case GPU_CONTROL_REG(SHADER_PWRTRANS_LO):
+-		return "SHADER_PWRTRANS";
+-	case GPU_CONTROL_REG(SHADER_READY_LO):
+-		return "SHADER_READY";
+-	case GPU_CONTROL_REG(CYCLE_COUNT_LO):
+-		return "CYCLE_COUNT";
+-	case GPU_CONTROL_REG(TIMESTAMP_LO):
+-		return "TIMESTAMP";
+-	case GPU_CONTROL_REG(LATEST_FLUSH):
+-		return "LATEST_FLUSH";
+-	// JOB_CONTROL_REG
+-	case JOB_CONTROL_REG(JOB_IRQ_MASK):
+-		return "JOB_IRQ_MASK";
+-	case JOB_CONTROL_REG(JOB_IRQ_CLEAR):
+-		return "JOB_IRQ_CLEAR";
+-	case JOB_CONTROL_REG(JOB_IRQ_STATUS):
+-		return "JOB_IRQ_STATUS";
+-	case JOB_CONTROL_REG(JOB_IRQ_RAWSTAT):
+-		return "JOB_IRQ_RAWSTAT";
+-	case JOB_CONTROL_REG(JOB_IRQ_JS_STATE):
+-		return "JOB_IRQ_JS_STATE";
+-	case JOB_CONTROL_REG(JOB_SLOT0 + JS_COMMAND_NEXT):
+-		return "JOB_SLOT0__JS_COMMAND_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT0 + JS_HEAD_NEXT_LO):
+-		return "JOB_SLOT0__JS_HEAD_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT0 + JS_AFFINITY_NEXT_LO):
+-		return "JOB_SLOT0__JS_AFFINITY_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT0 + JS_CONFIG_NEXT):
+-		return "JOB_SLOT0__JS_CONFIG_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT0 + JS_FLUSH_ID_NEXT):
+-		return "JOB_SLOT0__JS_FLUSH_ID_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT1 + JS_COMMAND_NEXT):
+-		return "JOB_SLOT1__JS_COMMAND_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT1 + JS_HEAD_NEXT_LO):
+-		return "JOB_SLOT1__JS_HEAD_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT1 + JS_AFFINITY_NEXT_LO):
+-		return "JOB_SLOT1__JS_AFFINITY_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT1 + JS_CONFIG_NEXT):
+-		return "JOB_SLOT1__JS_CONFIG_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT1 + JS_FLUSH_ID_NEXT):
+-		return "JOB_SLOT1__JS_FLUSH_ID_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT2 + JS_COMMAND_NEXT):
+-		return "JOB_SLOT2__JS_COMMAND_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT2 + JS_HEAD_NEXT_LO):
+-		return "JOB_SLOT2__JS_HEAD_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT2 + JS_AFFINITY_NEXT_LO):
+-		return "JOB_SLOT2__JS_AFFINITY_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT2 + JS_CONFIG_NEXT):
+-		return "JOB_SLOT2__JS_CONFIG_NEXT";
+-	case JOB_CONTROL_REG(JOB_SLOT2 + JS_FLUSH_ID_NEXT):
+-		return "JOB_SLOT2__JS_FLUSH_ID_NEXT";
+-	// MMU_CONTROL_REG
+-	case MMU_CONTROL_REG(MMU_IRQ_MASK):
+-		return "MMU_IRQ_MASK";
+-	case MMU_CONTROL_REG(MMU_IRQ_CLEAR):
+-		return "MMU_IRQ_CLEAR";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_TRANSCFG_LO):
+-		return "MMU_AS0__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_TRANSTAB_LO):
+-		return "MMU_AS0__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_MEMATTR_LO):
+-		return "MMU_AS0__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_STATUS):
+-		return "MMU_AS0__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_COMMAND):
+-		return "MMU_AS0__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS0 + AS_LOCKADDR_LO):
+-		return "MMU_AS0__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_TRANSCFG_LO):
+-		return "MMU_AS1__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_TRANSTAB_LO):
+-		return "MMU_AS1__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_MEMATTR_LO):
+-		return "MMU_AS1__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_STATUS):
+-		return "MMU_AS1__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_COMMAND):
+-		return "MMU_AS1__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS1 + AS_LOCKADDR_LO):
+-		return "MMU_AS1__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_TRANSCFG_LO):
+-		return "MMU_AS2__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_TRANSTAB_LO):
+-		return "MMU_AS2__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_MEMATTR_LO):
+-		return "MMU_AS2__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_STATUS):
+-		return "MMU_AS2__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_COMMAND):
+-		return "MMU_AS2__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS2 + AS_LOCKADDR_LO):
+-		return "MMU_AS2__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_TRANSCFG_LO):
+-		return "MMU_AS3__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_TRANSTAB_LO):
+-		return "MMU_AS3__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_MEMATTR_LO):
+-		return "MMU_AS3__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_STATUS):
+-		return "MMU_AS3__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_COMMAND):
+-		return "MMU_AS3__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS3 + AS_LOCKADDR_LO):
+-		return "MMU_AS3__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_TRANSCFG_LO):
+-		return "MMU_AS4__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_TRANSTAB_LO):
+-		return "MMU_AS4__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_MEMATTR_LO):
+-		return "MMU_AS4__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_STATUS):
+-		return "MMU_AS4__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_COMMAND):
+-		return "MMU_AS4__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS4 + AS_LOCKADDR_LO):
+-		return "MMU_AS4__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_TRANSCFG_LO):
+-		return "MMU_AS5__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_TRANSTAB_LO):
+-		return "MMU_AS5__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_MEMATTR_LO):
+-		return "MMU_AS5__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_STATUS):
+-		return "MMU_AS5__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_COMMAND):
+-		return "MMU_AS5__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS5 + AS_LOCKADDR_LO):
+-		return "MMU_AS5__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_TRANSCFG_LO):
+-		return "MMU_AS6__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_TRANSTAB_LO):
+-		return "MMU_AS6__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_MEMATTR_LO):
+-		return "MMU_AS6__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_STATUS):
+-		return "MMU_AS6__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_COMMAND):
+-		return "MMU_AS6__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS6 + AS_LOCKADDR_LO):
+-		return "MMU_AS6__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_TRANSCFG_LO):
+-		return "MMU_AS7__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_TRANSTAB_LO):
+-		return "MMU_AS7__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_MEMATTR_LO):
+-		return "MMU_AS7__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_STATUS):
+-		return "MMU_AS7__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_COMMAND):
+-		return "MMU_AS7__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS7 + AS_LOCKADDR_LO):
+-		return "MMU_AS7__AS_LOCKADDR";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_TRANSCFG_LO):
+-		return "MMU_AS8__AS_TRANSCFG";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_TRANSTAB_LO):
+-		return "MMU_AS8__AS_TRANSTAB";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_MEMATTR_LO):
+-		return "MMU_AS8__AS_MEMATTR";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_STATUS):
+-		return "MMU_AS8__AS_STATUS";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_COMMAND):
+-		return "MMU_AS8__AS_COMMAND";
+-	case MMU_CONTROL_REG(MMU_AS8 + AS_LOCKADDR_LO):
+-		return "MMU_AS8__AS_LOCKADDR";
++static int shadow_decode_as_shared_reg(u32 reg_idx, int *as_idx, u32 *field_off)
++{
++	u32 base;
++
++	if (reg_idx < MMU_CONTROL_REG(MMU_AS0) ||
++	    reg_idx > MMU_CONTROL_REG(MMU_AS15 + AS_TRANSCFG_HI))
++		return -EINVAL;
++
++	base = reg_idx - MMU_CONTROL_REG(MMU_AS0);
++	*as_idx = base >> 6;
++	*field_off = base & 0x3F;
++
++	switch (*field_off) {
++	case AS_TRANSTAB_LO:
++	case AS_TRANSTAB_HI:
++	case AS_MEMATTR_LO:
++	case AS_MEMATTR_HI:
++	case AS_LOCKADDR_LO:
++	case AS_LOCKADDR_HI:
++	case AS_TRANSCFG_LO:
++	case AS_TRANSCFG_HI:
++		return 0;
+ 	default:
+-		return "UNKNOWN";
+-    }
++		return -EINVAL;
++	}
+ }
+-#endif
++
++static void shadow_as_state_write32(pid_t pid, u32 reg_idx, u32 value)
++{
++	struct shadow_mmio_entry *entry;
++	struct shadow_as_state *state;
++	unsigned long flags;
++	int as_idx;
++	u32 field_off;
++
++	if (shadow_decode_as_shared_reg(reg_idx, &as_idx, &field_off))
++		return;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry(entry, &shadow_mmio_list, list) {
++		if (entry->pid != pid)
++			continue;
++
++		state = &entry->as_state[as_idx];
++		switch (field_off) {
++		case AS_TRANSTAB_LO:
++			state->transtab = (state->transtab & ~0xFFFFFFFFULL) | value;
++			break;
++		case AS_TRANSTAB_HI:
++			state->transtab = (state->transtab & 0xFFFFFFFFULL) |
++					  ((u64)value << 32);
++			break;
++		case AS_MEMATTR_LO:
++			state->memattr = (state->memattr & ~0xFFFFFFFFULL) | value;
++			break;
++		case AS_MEMATTR_HI:
++			state->memattr = (state->memattr & 0xFFFFFFFFULL) |
++					 ((u64)value << 32);
++			break;
++		case AS_LOCKADDR_LO:
++			state->lockaddr = (state->lockaddr & ~0xFFFFFFFFULL) | value;
++			break;
++		case AS_LOCKADDR_HI:
++			state->lockaddr = (state->lockaddr & 0xFFFFFFFFULL) |
++					  ((u64)value << 32);
++			break;
++		case AS_TRANSCFG_LO:
++			state->transcfg = (state->transcfg & ~0xFFFFFFFFULL) | value;
++			break;
++		case AS_TRANSCFG_HI:
++			state->transcfg = (state->transcfg & 0xFFFFFFFFULL) |
++					  ((u64)value << 32);
++			break;
++		default:
++			break;
++		}
++		break;
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++}
++
++static void shadow_as_state_write64(pid_t pid, u32 reg_idx, u64 value)
++{
++	struct shadow_mmio_entry *entry;
++	struct shadow_as_state *state;
++	unsigned long flags;
++	int as_idx;
++	u32 field_off;
++
++	if (shadow_decode_as_shared_reg(reg_idx, &as_idx, &field_off))
++		return;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry(entry, &shadow_mmio_list, list) {
++		if (entry->pid != pid)
++			continue;
++
++		state = &entry->as_state[as_idx];
++		switch (field_off) {
++		case AS_TRANSTAB_LO:
++			state->transtab = value;
++			break;
++		case AS_MEMATTR_LO:
++			state->memattr = value;
++			break;
++		case AS_LOCKADDR_LO:
++			state->lockaddr = value;
++			break;
++		case AS_TRANSCFG_LO:
++			state->transcfg = value;
++			break;
++		default:
++			break;
++		}
++		break;
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++}
++
++static bool shadow_as_state_snapshot(pid_t pid, int as_idx,
++				     struct shadow_as_state *state)
++{
++	struct shadow_mmio_entry *entry;
++	unsigned long flags;
++	bool found = false;
++
++	if (as_idx < 0 || as_idx >= SHADOW_AS_SLOTS)
++		return false;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry(entry, &shadow_mmio_list, list) {
++		if (entry->pid != pid)
++			continue;
++
++		*state = entry->as_state[as_idx];
++		found = true;
++		break;
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++
++	return found;
++}
++
++int shadow_mmio_add(pid_t pid, u64 reg_base)
++{
++	struct shadow_mmio_entry *entry, *existing;
++	unsigned long flags;
++
++	if (pid <= 0 || reg_base == 0 || reg_base == (u64)-1) {
++		pr_warn_ratelimited("shadow_mmio_add: reject pid=%d reg_base=0x%llx\n",
++				    pid, reg_base);
++		return -EINVAL;
++	}
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++
++	list_for_each_entry(existing, &shadow_mmio_list, list) {
++		if (existing->pid == pid) {
++			existing->reg_base = reg_base;
++			memset(existing->as_state, 0, sizeof(existing->as_state));
++			spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++			return 0;
++		}
++	}
++
++	entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
++	if (!entry) {
++		spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++		return -ENOMEM;
++	}
++
++	entry->pid = pid;
++	entry->reg_base = reg_base;
++	memset(entry->as_state, 0, sizeof(entry->as_state));
++	list_add(&entry->list, &shadow_mmio_list);
++
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++
++	pr_debug("shadow_mmio_add: pid=%d, reg_base=0x%llx\n", pid, reg_base);
++	return 0;
++}
++
++void shadow_mmio_remove(pid_t pid)
++{
++	struct shadow_mmio_entry *entry, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry_safe(entry, tmp, &shadow_mmio_list, list) {
++		if (entry->pid == pid) {
++			list_del(&entry->list);
++			kfree(entry);
++			pr_debug("shadow_mmio_remove: pid=%d removed\n", pid);
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++}
++
++static void __maybe_unused shadow_mmio_cleanup(void)
++{
++	struct shadow_mmio_entry *entry, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_mmio_lock, flags);
++	list_for_each_entry_safe(entry, tmp, &shadow_mmio_list, list) {
++		list_del(&entry->list);
++		kfree(entry);
++	}
++	spin_unlock_irqrestore(&shadow_mmio_lock, flags);
++
++	pr_debug("shadow_mmio_cleanup: all entries removed\n");
++}
++
++static int inline is_mali_user_process(void)
++{
++	return 0 == strcmp("mali-cmar-backe", current->comm) ||
++	       0 == strcmp("mali-utility-worker", current->comm) ||
++	       0 == strcmp("mali-mem-purge", current->comm) ||
++	       0 == strcmp("mali-utility-wo", current->comm);
++}
++
++static u32 get_target_pid(void)
++{
++	u32 context_key = padex_core_current_context_key();
++
++	if (context_key)
++		return context_key;
++	if (is_mali_user_process()) {
++		return current->parent ? current->parent->tgid : current->tgid;
++	} else {
++		return current->tgid;
++	}
++}
++
++static u64 get_shadow_reg_base(int target_pid)
++{
++	u64 shadow_reg_base = 0;
++
++	if (SHADOW_INIT_MAGIC == READ_ONCE(shadow_initialized)) {
++		shadow_reg_base = shadow_mmio_find(target_pid);
++
++		if (shadow_reg_base == 0) {
++			shadow_reg_base = shadow_smc_get_mmio_timed(target_pid);
++			if (shadow_reg_base != 0 && shadow_reg_base != (u64)-1) {
++				shadow_mmio_add(target_pid, shadow_reg_base);
++			}
++		} else if (shadow_reg_base == (u64)-1) {
++			shadow_reg_base = 0;
++		}
++	}
++
++	return shadow_reg_base;
++}
++
++static u64 get_trapped_shadow_reg_base(u32 reg_idx)
++{
++	if (!shadow_should_trap_write32(reg_idx) &&
++	    !shadow_should_trap_write64(reg_idx))
++		return 0;
++
++	return get_shadow_reg_base(get_target_pid());
++}
++
++atomic_t global_mmio_count = ATOMIC_INIT(0);
+ 
+ u64 kbase_reg_get_gpu_id(struct kbase_device *kbdev)
+ {
+ 	u32 val[2] = { 0 };
+-
+ 	val[0] = mali_readl(kbdev->reg);
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_get_gpu_id] read from 0x%llx (GPU_ID) => %x\n", current->pid, current->comm, (u64)(kbdev->reg), val[0]);
+-#endif
++
++	atomic_inc(&global_mmio_count);
+ 
+ 	return (u64)val[0] | ((u64)val[1] << 32);
+ }
+@@ -269,27 +356,24 @@ u32 kbase_reg_read32(struct kbase_device *kbdev, u32 reg_enum)
+ 
+ 	if (WARN_ON(!kbdev->pm.backend.gpu_powered))
+ 		return 0;
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	if (atomic_read(&kbdev->mmio_disabled))
+-		return 0;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+-					      KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_32_BIT)))
++	if (unlikely(!kbase_reg_is_accessible(
++		    kbdev, reg_enum,
++		    KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_32_BIT)))
+ 		return 0;
+ 
+ 	val = mali_readl(kbdev->regmap.regs[reg_enum]);
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_read32] read from 0x%llx (%s) => %x\n", current->pid, current->comm, (u64)(kbdev->regmap.regs[reg_enum]), get_mmio_name(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+-#endif
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	if (unlikely(kbdev->io_history.enabled))
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], val, 0);
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum], val, 0);
+ #endif /* CONFIG_DEBUG_FS */
+ 
+ 	dev_dbg(kbdev->dev, "r32: reg %08x val %08x",
+ 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+ 
++	atomic_inc(&global_mmio_count);
++
+ 	return val;
+ }
+ KBASE_EXPORT_TEST_API(kbase_reg_read32);
+@@ -300,24 +384,20 @@ u64 kbase_reg_read64(struct kbase_device *kbdev, u32 reg_enum)
+ 
+ 	if (WARN_ON(!kbdev->pm.backend.gpu_powered))
+ 		return 0;
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	if (atomic_read(&kbdev->mmio_disabled))
+-		return 0;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+-					      KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_64_BIT)))
++	if (unlikely(!kbase_reg_is_accessible(
++		    kbdev, reg_enum,
++		    KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_64_BIT)))
+ 		return 0;
+ 
+ 	val = (u64)mali_readl(kbdev->regmap.regs[reg_enum]) |
+ 	      ((u64)mali_readl(kbdev->regmap.regs[reg_enum] + 4) << 32);
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_read64] read from 0x%llx (%s) => %llx\n", current->pid, current->comm, (u64)(kbdev->regmap.regs[reg_enum]), get_mmio_name(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+-#endif
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	if (unlikely(kbdev->io_history.enabled)) {
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], (u32)val, 0);
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum] + 4,
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum], (u32)val, 0);
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum] + 4,
+ 				     (u32)(val >> 32), 0);
+ 	}
+ #endif /* CONFIG_DEBUG_FS */
+@@ -325,6 +405,8 @@ u64 kbase_reg_read64(struct kbase_device *kbdev, u32 reg_enum)
+ 	dev_dbg(kbdev->dev, "r64: reg %08x val %016llx",
+ 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+ 
++	atomic_inc(&global_mmio_count);
++
+ 	return val;
+ }
+ KBASE_EXPORT_TEST_API(kbase_reg_read64);
+@@ -338,12 +420,9 @@ u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg_enum)
+ 
+ 	if (WARN_ON(!kbdev->pm.backend.gpu_powered))
+ 		return 0;
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	if (atomic_read(&kbdev->mmio_disabled))
+-		return 0;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+-					      KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_64_BIT)))
++	if (unlikely(!kbase_reg_is_accessible(
++		    kbdev, reg_enum,
++		    KBASE_REGMAP_PERM_READ | KBASE_REGMAP_WIDTH_64_BIT)))
+ 		return 0;
+ 
+ 	do {
+@@ -353,14 +432,13 @@ u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg_enum)
+ 	} while (hi1 != hi2);
+ 
+ 	val = lo | (((u64)hi1) << 32);
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_read64_coherent] read from 0x%llx (%s) => %llx\n", current->pid, current->comm, (u64)(kbdev->regmap.regs[reg_enum]), get_mmio_name(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+-#endif
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	if (unlikely(kbdev->io_history.enabled)) {
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], (u32)val, 0);
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum] + 4,
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum], (u32)val, 0);
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum] + 4,
+ 				     (u32)(val >> 32), 0);
+ 	}
+ #endif /* CONFIG_DEBUG_FS */
+@@ -368,65 +446,124 @@ u64 kbase_reg_read64_coherent(struct kbase_device *kbdev, u32 reg_enum)
+ 	dev_dbg(kbdev->dev, "r64: reg %08x val %016llx",
+ 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), val);
+ 
++	atomic_inc(&global_mmio_count);
++
+ 	return val;
+ }
+ KBASE_EXPORT_TEST_API(kbase_reg_read64_coherent);
+ 
+ void kbase_reg_write32(struct kbase_device *kbdev, u32 reg_enum, u32 value)
+ {
++	u64 shadow_reg_base, offset;
++	void __iomem *target_addr;
++	int js_idx, as_idx, reg_idx;
++	u32 target_pid = -1;
++
+ 	if (WARN_ON(!kbdev->pm.backend.gpu_powered))
+ 		return;
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	if (atomic_read(&kbdev->mmio_disabled))
+-		return;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+-					      KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_32_BIT)))
++	if (unlikely(!kbase_reg_is_accessible(
++		    kbdev, reg_enum,
++		    KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_32_BIT)))
+ 		return;
+ 
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_write32] write to 0x%llx (%s) => %x\n", current->pid, current->comm, (u64)(kbdev->regmap.regs[reg_enum]), get_mmio_name(kbdev->regmap.regs[reg_enum] - kbdev->reg), value);
+-#endif
+-	mali_writel(value, kbdev->regmap.regs[reg_enum]);
++	reg_idx = kbdev->regmap.regs[reg_enum] -
++		  kbdev->reg;
++	shadow_reg_base = get_trapped_shadow_reg_base(reg_idx);
++	if (shadow_reg_base) {
++		target_pid = get_target_pid();
++		shadow_as_state_write32(target_pid, reg_idx, value);
++		offset = shadow_reg_base - (u64)kbdev->reg;
++		target_addr = kbdev->regmap.regs[reg_enum] + offset;
++		mali_writel(value, target_addr);
++		if (shadow_should_barrier_notify_write32(reg_idx)) {
++			js_idx = shadow_js_command_next_slot(reg_idx);
++			as_idx = shadow_as_command_slot(reg_idx);
++			if (js_idx >= 0) {
++				shadow_smc_log_mmio_timed(target_pid, COMMAND_JS, value,
++							  js_idx);
++			} else if (as_idx >= 0) {
++				struct shadow_as_state as_state = { 0 };
++
++				if (!shadow_as_state_snapshot(target_pid, as_idx,
++							      &as_state))
++					dev_warn_ratelimited(kbdev->dev,
++						"PaDEx: missing AS state pid=%u as=%d before cmd=0x%x\n",
++						target_pid, as_idx, value);
++
++				shadow_smc_log_as_full_timed(target_pid, as_idx,
++							     value,
++							     as_state.transtab,
++							     as_state.memattr,
++							     as_state.lockaddr,
++							     as_state.transcfg);
++			}
++		}
++	} else {
++		mali_writel(value, kbdev->regmap.regs[reg_enum]);
++	}
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	if (unlikely(kbdev->io_history.enabled))
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], value, 1);
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum], value, 1);
+ #endif /* CONFIG_DEBUG_FS */
+ 
+ 	dev_dbg(kbdev->dev, "w32: reg %08x val %08x",
+ 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), value);
++
++	atomic_inc(&global_mmio_count);
+ }
+ KBASE_EXPORT_TEST_API(kbase_reg_write32);
+ 
+ void kbase_reg_write64(struct kbase_device *kbdev, u32 reg_enum, u64 value)
+ {
++	u64 shadow_reg_base, offset;
++	void __iomem *target_addr;
++	u32 target_pid = -1;
++	int as_idx, reg_idx;
++
+ 	if (WARN_ON(!kbdev->pm.backend.gpu_powered))
+ 		return;
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	if (atomic_read(&kbdev->mmio_disabled))
+-		return;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-	if (unlikely(!kbase_reg_is_accessible(kbdev, reg_enum,
+-					      KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_64_BIT)))
++	if (unlikely(!kbase_reg_is_accessible(
++		    kbdev, reg_enum,
++		    KBASE_REGMAP_PERM_WRITE | KBASE_REGMAP_WIDTH_64_BIT)))
+ 		return;
+ 
+-#if DEBUG_REG_ACCESS
+-	printk("[ PID: %d,\tPROC: %s ] [kbase_reg_write64] write to 0x%llx (%s) => %llx\n", current->pid, current->comm, (u64)(kbdev->regmap.regs[reg_enum]), get_mmio_name(kbdev->regmap.regs[reg_enum] - kbdev->reg), value);
+-#endif
+-	mali_writel(value & 0xFFFFFFFF, kbdev->regmap.regs[reg_enum]);
+-	mali_writel(value >> 32, kbdev->regmap.regs[reg_enum] + 4);
++	reg_idx = kbdev->regmap.regs[reg_enum] -
++		  kbdev->reg;
++	shadow_reg_base = get_trapped_shadow_reg_base(reg_idx);
++	if (shadow_reg_base) {
++		target_pid = get_target_pid();
++		shadow_as_state_write64(target_pid, reg_idx, value);
++		offset = shadow_reg_base - (u64)kbdev->reg;
++		target_addr = kbdev->regmap.regs[reg_enum] + offset;
++		mali_writel(value & 0xFFFFFFFF, target_addr);
++		mali_writel(value >> 32, target_addr + 4);
++		if (shadow_should_barrier_notify_write64(reg_idx)) {
++			as_idx = shadow_as_command_slot(reg_idx);
++			if (as_idx >= 0)
++				shadow_smc_log_mmio_timed(target_pid, COMMAND_AS, value,
++							  as_idx);
++		}
++	} else {
++		mali_writel(value & 0xFFFFFFFF, kbdev->regmap.regs[reg_enum]);
++		mali_writel(value >> 32, kbdev->regmap.regs[reg_enum] + 4);
++	}
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	if (unlikely(kbdev->io_history.enabled)) {
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum], (u32)value,
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum], (u32)value,
+ 				     1);
+-		kbase_io_history_add(&kbdev->io_history, kbdev->regmap.regs[reg_enum] + 4,
++		kbase_io_history_add(&kbdev->io_history,
++				     kbdev->regmap.regs[reg_enum] + 4,
+ 				     (u32)(value >> 32), 1);
+ 	}
+ #endif /* CONFIG_DEBUG_FS */
+ 
+ 	dev_dbg(kbdev->dev, "w64: reg %08x val %016llx",
+ 		(u32)(kbdev->regmap.regs[reg_enum] - kbdev->reg), value);
++
++	atomic_inc(&global_mmio_count);
+ }
+ KBASE_EXPORT_TEST_API(kbase_reg_write64);
+diff --git a/drivers/gpu/arm/midgard/jm/mali_kbase_jm_defs.h b/drivers/gpu/arm/midgard/jm/mali_kbase_jm_defs.h
+index b1d0da9..af65f32 100644
+--- a/drivers/gpu/arm/midgard/jm/mali_kbase_jm_defs.h
++++ b/drivers/gpu/arm/midgard/jm/mali_kbase_jm_defs.h
+@@ -287,6 +290,7 @@ enum kbase_atom_gpu_rb_state {
+ 	KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_PREV,
+ 	KBASE_ATOM_GPU_RB_WAITING_PROTECTED_MODE_TRANSITION,
+ 	KBASE_ATOM_GPU_RB_WAITING_FOR_CORE_AVAILABLE,
++	KBASE_ATOM_GPU_RB_WAITING_TFA_GRANT,
+ 	KBASE_ATOM_GPU_RB_READY,
+ 	KBASE_ATOM_GPU_RB_SUBMITTED,
+ 	KBASE_ATOM_GPU_RB_RETURN_TO_JS = -1
+@@ -526,8 +530,8 @@ struct kbase_jd_atom {
+ 	struct kbase_va_region **extres;
+ 
+ 	u32 device_nr;
+-	u64 jc; // pointer to gpu kernel?
+-	void *softjob_data; // ?
++	u64 jc;
++	void *softjob_data;
+ #if IS_ENABLED(CONFIG_SYNC_FILE)
+ 	struct {
+ 		/* Use the functions/API defined in mali_kbase_fence.h to
+@@ -613,8 +617,34 @@ struct kbase_jd_atom {
+ 	struct rb_node runnable_tree_node;
+ 
+ 	u32 age;
++
++	u32 padex_ticket;
++	u64 padex_job_token;
++	u64 padex_submit_ns;
++	u64 padex_submit_jc;
++	u64 padex_query_ready_after_ns;
++	u8 padex_owner_granted;
++	u8 padex_kill_issued;
+ };
+ 
++static inline void kbasep_padex_atom_clear_state(struct kbase_jd_atom *katom)
++{
++	katom->padex_ticket = 0;
++	katom->padex_query_ready_after_ns = 0;
++	katom->padex_owner_granted = 0;
++	katom->padex_kill_issued = 0;
++}
++
++static inline void kbasep_padex_atom_set_owner(struct kbase_jd_atom *katom,
++					       u32 ticket, u64 submit_jc)
++{
++	katom->padex_ticket = ticket;
++	katom->padex_submit_jc = submit_jc;
++	katom->padex_query_ready_after_ns = 0;
++	katom->padex_owner_granted = 1;
++	katom->padex_kill_issued = 0;
++}
++
+ static inline bool kbase_jd_katom_is_protected(const struct kbase_jd_atom *katom)
+ {
+ 	return (bool)(katom->atom_flags & KBASE_KATOM_FLAG_PROTECTED);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_core_linux.c b/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+index 23bb12d..fe3561c 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_core_linux.c
+@@ -72,9 +72,13 @@
+ #include "mali_kbase_gwt.h"
+ #endif
+ #include "backend/gpu/mali_kbase_pm_internal.h"
++#include "shadow/shadow_gpu_mmio.h"
++#include "shadow/shadow_metrics.h"
++#include "shadow/padex_core_mgr.h"
+ #include "mali_kbase_dvfs_debugfs.h"
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ #include "mali_kbase_pbha_debugfs.h"
++#include "shadow/shadow_debugfs.h"
+ #endif
+ 
+ #include <linux/module.h>
+@@ -121,6 +125,9 @@
+ 
+ #include <mali_kbase_caps.h>
+ 
++#include <shadow/shadow_smc_call.h>
++#include <shadow/shadow_gpu_mmio.h>
++
+ #define KERNEL_SIDE_DDK_VERSION_STRING "K:" MALI_RELEASE_NAME "(GPL)"
+ 
+ /**
+@@ -173,6 +180,8 @@ static const struct mali_kbase_capability_def kbase_caps_table[MALI_KBASE_NUM_CA
+ static struct mutex kbase_probe_mutex;
+ #endif
+ 
++static struct device *mali_device;
++
+ static void kbase_file_destroy_kctx_worker(struct work_struct *work);
+ 
+ /**
+@@ -473,6 +482,8 @@ static void kbase_file_delete(struct kbase_file *const kfile)
+ static int kbase_api_handshake(struct kbase_file *kfile, struct kbase_ioctl_version_check *version)
+ {
+ 	int err = 0;
++	u64 start_ns = ktime_get_ns();
++	bool legacy_handshake = false;
+ 
+ 	switch (version->major) {
+ 	case BASE_UK_VERSION_MAJOR:
+@@ -495,12 +506,11 @@ static int kbase_api_handshake(struct kbase_file *kfile, struct kbase_ioctl_vers
+ 	if (unlikely(err))
+ 		return err;
+ 
+-	/* For backward compatibility, we may need to create the context before
+-	 * the flags have been set. Originally it was created on file open
+-	 * (with job submission disabled) but we don't support that usage.
+-	 */
+-	if (!mali_kbase_supports_system_monitor(kbase_file_get_api_version(kfile)))
+-		err = kbase_file_create_kctx(kfile, BASE_CONTEXT_SYSTEM_MONITOR_SUBMIT_DISABLED);
++	if (!mali_kbase_supports_system_monitor(kbase_file_get_api_version(kfile))) {
++		legacy_handshake = true;
++	}
++
++	shadow_metrics_record_handshake(legacy_handshake, ktime_get_ns() - start_ns);
+ 
+ 	return err;
+ }
+@@ -514,6 +524,33 @@ static int kbase_api_handshake_dummy(struct kbase_file *kfile,
+ 	return -EPERM;
+ }
+ 
++static struct kbase_context *
++kbase_file_get_or_create_legacy_kctx(struct kbase_file *const kfile)
++{
++	int err;
++
++	if (WARN_ON(!kfile))
++		return NULL;
++
++	if (atomic_read(&kfile->setup_state) == KBASE_FILE_COMPLETE)
++		return kbase_file_get_kctx_if_setup_complete(kfile);
++
++	if (atomic_read(&kfile->setup_state) != KBASE_FILE_NEED_CTX)
++		return NULL;
++
++	if (atomic_read(&kfile->setup_state) < KBASE_FILE_NEED_CTX)
++		return NULL;
++
++	if (mali_kbase_supports_system_monitor(kbase_file_get_api_version(kfile)))
++		return NULL;
++
++	err = kbase_file_create_kctx(kfile, BASE_CONTEXT_SYSTEM_MONITOR_SUBMIT_DISABLED);
++	if (err)
++		return NULL;
++
++	return kbase_file_get_kctx_if_setup_complete(kfile);
++}
++
+ static int
+ kbase_api_kinstr_prfcnt_enum_info(struct kbase_file *kfile,
+ 				  struct kbase_ioctl_kinstr_prfcnt_enum_info *prfcnt_enum_info)
+@@ -726,6 +763,7 @@ static int kbase_file_create_kctx(struct kbase_file *const kfile,
+ {
+ 	struct kbase_device *kbdev = NULL;
+ 	struct kbase_context *kctx = NULL;
++	u64 start_ns = ktime_get_ns();
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	char kctx_name[64];
+ #endif
+@@ -776,6 +814,7 @@ static int kbase_file_create_kctx(struct kbase_file *const kfile,
+ 
+ 	kfile->kctx = kctx;
+ 	atomic_set(&kfile->setup_state, KBASE_FILE_COMPLETE);
++	shadow_metrics_record_kctx_create(ktime_get_ns() - start_ns);
+ 
+ 	return 0;
+ }
+@@ -786,8 +825,6 @@ static int kbase_open(struct inode *inode, struct file *filp)
+ 	struct kbase_file *kfile;
+ 	int ret = 0;
+ 
+-	// printk("calling kbase_open\n");
+-
+ 	kbdev = kbase_find_device((int)iminor(inode));
+ 
+ 	if (!kbdev)
+@@ -825,11 +862,10 @@ static int kbase_release(struct inode *inode, struct file *filp)
+ {
+ 	struct kbase_file *const kfile = filp->private_data;
+ 
+-	// printk("calling kbase_release\n");
+-
+ 	CSTD_UNUSED(inode);
+ 
+ 	kbase_file_delete(kfile);
++
+ 	return 0;
+ }
+ 
+@@ -866,18 +902,17 @@ static int kbase_flush(struct file *filp, fl_owner_t id)
+ static int kbase_api_set_flags(struct kbase_file *kfile, struct kbase_ioctl_set_flags *flags)
+ {
+ 	int err = 0;
+-	unsigned long const api_version = kbase_file_get_api_version(kfile);
+ 	struct kbase_context *kctx = NULL;
+ 
+ 	/* Validate flags */
+ 	if (flags->create_flags != (flags->create_flags & BASEP_CONTEXT_CREATE_KERNEL_FLAGS))
+ 		return -EINVAL;
+ 
+-	/* For backward compatibility, the context may have been created before
+-	 * the flags were set.
+ 	 */
+-	if (mali_kbase_supports_system_monitor(api_version)) {
++	if (atomic_read(&kfile->setup_state) == KBASE_FILE_NEED_CTX) {
+ 		err = kbase_file_create_kctx(kfile, flags->create_flags);
++		if (!err)
++			kctx = kbase_file_get_kctx_if_setup_complete(kfile);
+ 	} else {
+ #if !MALI_USE_CSF
+ 		struct kbasep_js_kctx_info *js_kctx_info = NULL;
+@@ -909,6 +944,9 @@ static int kbase_api_set_flags(struct kbase_file *kfile, struct kbase_ioctl_set_
+ #endif
+ 	}
+ 
++	if (!err && kctx)
++		err = kbase_shadow_mmio_enable_kctx(kctx);
++
+ 	return err;
+ }
+ 
+@@ -1093,6 +1131,7 @@ static int kbase_api_mem_alloc(struct kbase_context *kctx, union kbase_ioctl_mem
+ 	reg = kbase_mem_alloc(kctx, alloc->in.va_pages, alloc->in.commit_pages, alloc->in.extension,
+ 			      &flags, &gpu_va, mmu_sync_info);
+ 
++
+ 	if (!reg)
+ 		return -ENOMEM;
+ 
+@@ -1855,12 +1894,25 @@ static int kbasep_ioctl_set_limited_core_count(
+ 	return 0;
+ }
+ 
++extern atomic_t global_mmio_count;
++
+ static long kbase_kfile_ioctl(struct kbase_file *kfile, unsigned int cmd, unsigned long arg)
+ {
+ 	struct kbase_context *kctx = NULL;
+ 	struct kbase_device *kbdev = kfile->kbdev;
+ 	void __user *uarg = (void __user *)arg;
+ 
++	switch (cmd) {
++	case KBASE_IOCTL_INIT_MMIO_COUNT:
++		atomic_set(&global_mmio_count, 0);
++		shadow_metrics_reset();
++		shadow_smc_sec_stats_reset_timed();
++		return SHADOW_IOCTL_OK;
++	case KBASE_IOCTL_RESET_MMIO_COUNT:
++		atomic_set(&global_mmio_count, 0);
++		return SHADOW_IOCTL_OK;
++	}
++
+ 	/* Only these ioctls are available until setup is complete */
+ 	switch (cmd) {
+ 	case KBASE_IOCTL_VERSION_CHECK:
+@@ -2163,12 +2215,23 @@ static long kbase_kfile_ioctl(struct kbase_file *kfile, unsigned int cmd, unsign
+ static long kbase_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	struct kbase_file *const kfile = filp->private_data;
++	struct kbase_context *kctx;
++	struct padex_core_scope core_scope;
+ 	long ioctl_ret;
++	int err;
+ 
+ 	if (unlikely(!kbase_file_inc_fops_count_if_allowed(kfile)))
+ 		return -EPERM;
+ 
++	kctx = kbase_file_get_kctx_if_setup_complete(kfile);
++	err = padex_core_scope_enter(kctx, &core_scope);
++	if (err) {
++		kbase_file_dec_fops_count(kfile);
++		return err;
++	}
++
+ 	ioctl_ret = kbase_kfile_ioctl(kfile, cmd, arg);
++	padex_core_scope_exit(kctx, &core_scope);
+ 	kbase_file_dec_fops_count(kfile);
+ 
+ 	return ioctl_ret;
+@@ -2384,6 +2447,8 @@ static int kbase_mmap(struct file *const filp, struct vm_area_struct *const vma)
+ 		return -EPERM;
+ 
+ 	kctx = kbase_file_get_kctx_if_setup_complete(kfile);
++	if (!kctx)
++		kctx = kbase_file_get_or_create_legacy_kctx(kfile);
+ 	if (likely(kctx))
+ 		ret = kbase_context_mmap(kctx, vma);
+ 	else
+@@ -2416,6 +2481,8 @@ static unsigned long kbase_get_unmapped_area(struct file *const filp, const unsi
+ 		return -EPERM;
+ 
+ 	kctx = kbase_file_get_kctx_if_setup_complete(kfile);
++	if (!kctx)
++		kctx = kbase_file_get_or_create_legacy_kctx(kfile);
+ 	if (likely(kctx))
+ 		address = kbase_context_get_unmapped_area(kctx, addr, len, pgoff, flags);
+ 	else
+@@ -4525,6 +4592,7 @@ static int kbase_common_reg_map(struct kbase_device *kbdev)
+ 		goto out_region;
+ 	}
+ 
++
+ 	kbdev->reg = mali_ioremap(kbdev->reg_start, kbdev->reg_size);
+ 	if (!kbdev->reg) {
+ 		dev_err(kbdev->dev, "Can't remap register window\n");
+@@ -4549,6 +4617,7 @@ static void kbase_common_reg_unmap(struct kbase_device *const kbdev)
+ 		kbdev->reg_start = 0;
+ 		kbdev->reg_size = 0;
+ 	}
++
+ }
+ #endif /* !IS_ENABLED(CONFIG_MALI_NO_MALI) */
+ 
+@@ -4561,7 +4630,7 @@ int registers_map(struct kbase_device *const kbdev)
+ 	struct resource *reg_res;
+ 	int err;
+ 
+-	reg_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	reg_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	if (!reg_res) {
+ 		dev_err(kbdev->dev, "Invalid register resource\n");
+ 		return -ENOENT;
+@@ -4570,6 +4639,8 @@ int registers_map(struct kbase_device *const kbdev)
+ 	kbdev->reg_start = reg_res->start;
+ 	kbdev->reg_size = resource_size(reg_res);
+ 
++
++
+ #if MALI_USE_CSF
+ 	if (kbdev->reg_size <
+ 	    (CSF_HW_DOORBELL_PAGE_OFFSET + CSF_NUM_DOORBELL * CSF_HW_DOORBELL_PAGE_SIZE)) {
+@@ -5185,6 +5256,9 @@ static struct dentry *init_debugfs(struct kbase_device *kbdev)
+ 		dev_err(kbdev->dev, "Unable to create serialize_jobs debugfs entry\n");
+ 		return dentry;
+ 	}
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++	kbase_padex_debugfs_init(kbdev);
++#endif
+ 	kbase_timeline_io_debugfs_init(kbdev);
+ #endif
+ 	kbase_dvfs_status_debugfs_init(kbdev);
+@@ -5993,6 +6067,7 @@ static int kbase_platform_device_probe(struct platform_device *pdev)
+ 	struct kbase_device *kbdev;
+ 	int err = 0;
+ 
++
+ 	mali_kbase_print_cs_experimental();
+ 
+ 	kbdev = kbase_device_alloc();
+@@ -6012,7 +6087,6 @@ static int kbase_platform_device_probe(struct platform_device *pdev)
+ 	mutex_lock(&kbase_probe_mutex);
+ #endif
+ 	err = kbase_device_init(kbdev);
+-	dev_info(kbdev->dev, "err: %d\n", err);
+ 
+ 	if (err) {
+ 		if (err == -EPROBE_DEFER)
+@@ -6050,6 +6124,8 @@ static int kbase_platform_device_probe(struct platform_device *pdev)
+ #endif
+ 	}
+ 
++	mali_device = kbdev->mdev.this_device;
++
+ 	return err;
+ }
+ 
+@@ -6268,30 +6344,64 @@ static struct platform_driver kbase_platform_driver = {
+ 	},
+ };
+ 
++extern int shadow_initialized;
++
+ #if (KERNEL_VERSION(5, 3, 0) > LINUX_VERSION_CODE) && IS_ENABLED(CONFIG_OF)
+ module_platform_driver(kbase_platform_driver);
+ #else
+ static int __init kbase_driver_init(void)
+ {
+ 	int ret;
++	unsigned long cma_addr;
+ 
+ #if (KERNEL_VERSION(5, 3, 0) <= LINUX_VERSION_CODE)
+ 	mutex_init(&kbase_probe_mutex);
+ #endif
++	ret = padex_core_manager_init();
++	if (ret) {
++		pr_err("PaDEx: managed cores 0-3 are unavailable: %d\n", ret);
++		return ret;
++	}
++
++	cma_addr = init_mmio_region(NULL);
++	if (cma_addr == SHADOW_CMA_ALLOC_FAIL) {
++		pr_err("PaDEx: init_mmio_region failed\n");
++		padex_core_manager_term();
++		return -ENOMEM;
++	}
++
++	ret = padex_core_shadow_init(cma_addr);
++	if (ret) {
++		pr_err("PaDEx: shadow init on Hermes core failed: %d\n", ret);
++		term_mmio_region();
++		padex_core_manager_term();
++		return ret;
++	}
++
++	WRITE_ONCE(shadow_initialized, SHADOW_INIT_MAGIC);
++	smp_wmb();
+ 
+ #ifndef CONFIG_OF
+ 	ret = kbase_platform_register();
+ 	if (ret)
+-		return ret;
++		goto shadow_exit;
+ #endif
+ 	ret = platform_driver_register(&kbase_platform_driver);
+-#ifndef CONFIG_OF
+ 	if (ret) {
++#ifndef CONFIG_OF
+ 		kbase_platform_unregister();
+-		return ret;
+-	}
+ #endif
++		goto shadow_exit;
++	}
++
++	return 0;
+ 
++shadow_exit:
++	WRITE_ONCE(shadow_initialized, 0);
++	smp_wmb();
++	padex_core_shadow_exit();
++	term_mmio_region();
++	padex_core_manager_term();
+ 	return ret;
+ }
+ 
+@@ -6301,6 +6411,12 @@ static void __exit kbase_driver_exit(void)
+ #ifndef CONFIG_OF
+ 	kbase_platform_unregister();
+ #endif
++
++	WRITE_ONCE(shadow_initialized, 0);
++	smp_wmb();
++	padex_core_shadow_exit();
++	term_mmio_region();
++	padex_core_manager_term();
+ }
+ 
+ module_init(kbase_driver_init);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_debug_job_fault.c b/drivers/gpu/arm/midgard/mali_kbase_debug_job_fault.c
+index 679dd75..0a0f4b9 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_debug_job_fault.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_debug_job_fault.c
+@@ -22,6 +22,7 @@
+ #include <mali_kbase.h>
+ #include <linux/spinlock.h>
+ #include <mali_kbase_hwaccess_jm.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 
+@@ -162,7 +163,8 @@ static void kbase_job_fault_resume_event_cleanup(struct kbase_context *kctx)
+ 						      &kctx->job_fault_resume_event_list);
+ 		WARN_ON(work_pending(&event->katom->work));
+ 		INIT_WORK(&event->katom->work, kbase_jd_done_worker);
+-		queue_work(kctx->jctx.job_done_wq, &event->katom->work);
++		padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++					      &event->katom->work);
+ 	}
+ }
+ 
+@@ -193,7 +195,8 @@ static void kbase_job_fault_resume_worker(struct work_struct *data)
+ 	atomic_set(&kctx->job_fault_count, 0);
+ 	WARN_ON(work_pending(&katom->work));
+ 	INIT_WORK(&katom->work, kbase_jd_done_worker);
+-	queue_work(kctx->jctx.job_done_wq, &katom->work);
++	padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++				      &katom->work);
+ 
+ 	/* In case the following atoms were scheduled during failed job dump
+ 	 * the job_done_worker was held. We need to rerun it after the dump
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_defs.h b/drivers/gpu/arm/midgard/mali_kbase_defs.h
+index c2b0922..2143f18 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_defs.h
++++ b/drivers/gpu/arm/midgard/mali_kbase_defs.h
+@@ -74,6 +74,7 @@
+ #include <linux/sizes.h>
+ #include <linux/clk.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/cpumask.h>
+ 
+ /** Number of milliseconds before we time out on a GPU soft/hard reset */
+ #define RESET_TIMEOUT 500
+@@ -532,6 +533,7 @@ struct kbase_pm_device_data {
+  */
+ struct kbase_mem_pool {
+ 	struct kbase_device *kbdev;
++	u64 padex_context_handle;
+ 	size_t cur_size;
+ 	size_t max_size;
+ 	u8 order;
+@@ -1174,10 +1176,6 @@ struct kbase_device {
+ 	atomic_t timeline_flags;
+ 	struct kbase_timeline *timeline;
+ 
+-#if IS_ENABLED(CONFIG_DISABLE_MMIO_TEST)
+-	atomic_t mmio_disabled;
+-#endif /* CONFIG_DISABLE_MMIO_TEST */
+-
+ #if KBASE_KTRACE_TARGET_RBUF
+ 	struct kbase_ktrace ktrace;
+ #endif
+@@ -1969,6 +1967,19 @@ struct kbase_context {
+ 
+ 	pid_t tgid;
+ 	pid_t pid;
++	pid_t shadow_owner_tgid;
++	pid_t shadow_owner_pid;
++	u64 padex_context_handle;
++	u8 padex_context_slot;
++	u8 padex_core_id;
++	bool padex_affinity_saved;
++	cpumask_t padex_saved_cpus;
++	struct task_struct *padex_owner_task;
++	int shadow_mmio_idx;
++	uintptr_t shadow_phys_mmio;
++	void *shadow_mmio;
++	bool shadow_mmio_active;
++	bool shadow_mmio_registered;
+ 	atomic_t prioritized;
+ 	atomic_t used_pages;
+ 	atomic_t nonmapped_pages;
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c b/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
+index e6c31d4..704c5a9 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_gpuprops.c
+@@ -250,8 +250,8 @@ static int kbase_gpuprops_get_props(struct kbase_device *kbdev)
+ 	gpu_props->coherency_info.group.core_mask = gpu_props->shader_present;
+ 	gpu_props->coherency_info.group.num_cores = gpu_props->num_cores;
+ 
+-	gpu_props->mmu.va_bits = KBASE_UBFX64(regdump->mmu_features, 0U, 8);
+-	gpu_props->mmu.pa_bits = KBASE_UBFX64(regdump->mmu_features, 8U, 8);
++	gpu_props->mmu.va_bits = KBASE_UBFX64(regdump->mmu_features, 0U, 8);
++	gpu_props->mmu.pa_bits = KBASE_UBFX64(regdump->mmu_features, 8U, 8);
+ 
+ 	/*
+ 	 * this will get turned into the selected coherency mode.
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_jd.c b/drivers/gpu/arm/midgard/mali_kbase_jd.c
+index 3b68a37..a002794 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_jd.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_jd.c
+@@ -43,6 +43,8 @@
+ #include <mali_kbase_cs_experimental.h>
+ 
+ #include <mali_kbase_caps.h>
++#include <shadow/shadow_smc_call.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ /* Return whether katom will run on the GPU or not. Currently only soft jobs and
+  * dependency-only atoms do not run on the GPU
+@@ -70,6 +72,27 @@ static void __user *get_compat_pointer(struct kbase_context *kctx, const u64 p)
+ 	return u64_to_user_ptr(p);
+ }
+ 
++static void padex_cancel_atom_ownership(struct kbase_jd_atom *katom)
++{
++	if (katom->padex_owner_granted && katom->padex_ticket != 0U) {
++		int ret;
++
++		ret = shadow_smc_atom_abort_timed(katom->padex_ticket,
++						  BASE_JD_EVENT_JOB_CANCELLED);
++		if (ret)
++			dev_warn(katom->kctx->kbdev->dev,
++				 "PaDEx: cancel abort rejected for atom %pK ticket %u\n",
++				 (void *)katom, katom->padex_ticket);
++		kbasep_padex_atom_clear_state(katom);
++		return;
++	}
++
++	katom->padex_query_ready_after_ns = 0;
++	shadow_smc_atom_cancel_pending_timed(katom->kctx->tgid,
++					     (u64)(uintptr_t)katom->kctx,
++					     (u64)(uintptr_t)katom);
++}
++
+ /* Mark an atom as complete, and trace it in kinstr_jm */
+ static void jd_mark_atom_complete(struct kbase_jd_atom *katom)
+ {
+@@ -756,11 +779,22 @@ static bool jd_submit_atom(struct kbase_context *const kctx,
+ #endif /* MALI_JIT_PRESSURE_LIMIT_BASE */
+ 
+ 	katom->renderpass_id = user_atom->renderpass_id;
++	katom->padex_ticket = 0;
++	katom->padex_job_token = 0;
++	katom->padex_submit_ns = 0;
++	katom->padex_submit_jc = 0;
++	kbasep_padex_atom_clear_state(katom);
+ 
+ 	/* Implicitly sets katom->protected_state.enter as well. */
+ 	katom->protected_state.exit = KBASE_ATOM_EXIT_PROTECTED_CHECK;
+ 
+ 	katom->age = kctx->age_count++;
++	if (katom->seq_nr != 0)
++		katom->padex_job_token = katom->seq_nr;
++	else
++		katom->padex_job_token = BIT_ULL(63) |
++					 ((u64)kctx->id << 32) |
++					 (u64)katom->age;
+ 
+ 	INIT_LIST_HEAD(&katom->queue);
+ 	INIT_LIST_HEAD(&katom->jd_item);
+@@ -1481,7 +1515,8 @@ void kbase_jd_done(struct kbase_jd_atom *katom, unsigned int slot_nr, ktime_t *e
+ 
+ 	WARN_ON(work_pending(&katom->work));
+ 	INIT_WORK(&katom->work, kbase_jd_done_worker);
+-	queue_work(kctx->jctx.job_done_wq, &katom->work);
++	padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++				      &katom->work);
+ }
+ 
+ KBASE_EXPORT_TEST_API(kbase_jd_done);
+@@ -1503,10 +1538,13 @@ void kbase_jd_cancel(struct kbase_device *kbdev, struct kbase_jd_atom *katom)
+ 
+ 	WARN_ON(work_pending(&katom->work));
+ 
++	padex_cancel_atom_ownership(katom);
++
+ 	katom->event_code = BASE_JD_EVENT_JOB_CANCELLED;
+ 
+ 	INIT_WORK(&katom->work, jd_cancel_worker);
+-	queue_work(kctx->jctx.job_done_wq, &katom->work);
++	padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++				      &katom->work);
+ }
+ 
+ void kbase_jd_zap_context(struct kbase_context *kctx)
+@@ -1557,7 +1595,7 @@ int kbase_jd_init(struct kbase_context *kctx)
+ 	pcm_device = kctx->kbdev->pcm_dev;
+ 	kctx->jctx.max_priority = KBASE_JS_ATOM_SCHED_PRIO_REALTIME;
+ 
+-	kctx->jctx.job_done_wq = alloc_workqueue("mali_jd", WQ_HIGHPRI | WQ_UNBOUND, 1);
++	kctx->jctx.job_done_wq = alloc_workqueue("mali_jd", WQ_HIGHPRI, 1);
+ 	if (kctx->jctx.job_done_wq == NULL) {
+ 		mali_err = -ENOMEM;
+ 		goto out1;
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_js.c b/drivers/gpu/arm/midgard/mali_kbase_js.c
+index fa0b510..9067690 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_js.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_js.c
+@@ -31,6 +31,7 @@
+ 
+ #include <mali_kbase_defs.h>
+ #include <mali_kbase_config_defaults.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ #include "mali_kbase_jm.h"
+ #include "mali_kbase_hwaccess_jm.h"
+@@ -3068,7 +3069,8 @@ void kbase_js_unpull(struct kbase_context *kctx, struct kbase_jd_atom *katom)
+ 	kbase_job_check_leave_disjoint(kctx->kbdev, katom);
+ 
+ 	INIT_WORK(&katom->work, js_return_worker);
+-	queue_work(kctx->jctx.job_done_wq, &katom->work);
++	padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++				      &katom->work);
+ }
+ 
+ /**
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem.c b/drivers/gpu/arm/midgard/mali_kbase_mem.c
+index 71088dd..809e70e 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem.c
+@@ -28,6 +28,7 @@
+ #include <linux/compat.h>
+ #include <linux/version.h>
+ #include <linux/log2.h>
++#include <linux/ktime.h>
+ #if IS_ENABLED(CONFIG_OF)
+ #include <linux/of_platform.h>
+ #endif
+@@ -38,6 +39,7 @@
+ #include <hw_access/mali_kbase_hw_access_regmap.h>
+ #include <mali_kbase_cache_policy.h>
+ #include <mali_kbase_hw.h>
++#include <shadow/shadow_metrics.h>
+ #include <tl/mali_kbase_tracepoints.h>
+ #include <mali_kbase_native_mgm.h>
+ #include <mali_kbase_mem_pool_group.h>
+@@ -566,8 +568,9 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
+ 	} break;
+ 	}
+ 
+-	if (alloc->type != KBASE_MEM_TYPE_ALIAS)
++	if (alloc->type != KBASE_MEM_TYPE_ALIAS) {
+ 		kbase_mem_phy_alloc_gpu_unmapped(reg->gpu_alloc);
++	}
+ 
+ 	return err;
+ }
+@@ -864,15 +867,25 @@ KBASE_EXPORT_TEST_API(kbase_sync_now);
+ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *reg)
+ {
+ 	int err;
++	u64 start_ns;
+ 
+ 	KBASE_DEBUG_ASSERT(kctx != NULL);
+ 	KBASE_DEBUG_ASSERT(reg != NULL);
+ 	dev_dbg(kctx->kbdev->dev, "%s %pK in kctx %pK\n", __func__, (void *)reg, (void *)kctx);
+ 	lockdep_assert_held(&kctx->reg_lock);
++	start_ns = ktime_get_ns();
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_MEM_FREE_REGION_ENTER,
++					 kctx->tgid,
++					 (u64)(uintptr_t)reg, reg->nr_pages, 0);
+ 
+ 	if (kbase_va_region_is_no_user_free(reg)) {
+ 		dev_warn(kctx->kbdev->dev,
+ 			 "Attempt to free GPU memory whose freeing by user space is forbidden!\n");
++		shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_MEM_FREE_REGION_EXIT,
++						 kctx->tgid,
++						 (u64)(uintptr_t)reg, reg->nr_pages,
++						 -EINVAL);
++		shadow_metrics_record_mem_free_region(ktime_get_ns() - start_ns);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -898,8 +911,15 @@ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *re
+ 	err = kbase_gpu_munmap(kctx, reg);
+ 	if (err) {
+ 		dev_warn(kctx->kbdev->dev, "Could not unmap from the GPU...\n");
++		shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_MEM_FREE_REGION_EXIT,
++						 kctx->tgid,
++						 (u64)(uintptr_t)reg, reg->nr_pages, err);
++		shadow_metrics_record_mem_free_region(ktime_get_ns() - start_ns);
+ 		goto out;
+ 	}
++	shadow_metrics_record_free_stage(
++		SHADOW_FREE_STAGE_MEM_FREE_REGION_GPU_MUNMAP_DONE,
++		kctx->tgid, (u64)(uintptr_t)reg, reg->nr_pages, 0);
+ 
+ #if MALI_USE_CSF
+ 	if (((kbase_bits_to_zone(reg->flags)) == FIXED_VA_ZONE) ||
+@@ -913,6 +933,12 @@ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *re
+ 
+ 	/* This will also free the physical pages */
+ 	kbase_free_alloced_region(reg);
++	shadow_metrics_record_free_stage(
++		SHADOW_FREE_STAGE_MEM_FREE_REGION_ALLOC_DONE,
++		kctx->tgid, (u64)(uintptr_t)reg, 0, 0);
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_MEM_FREE_REGION_EXIT,
++					 kctx->tgid, 0, 0, 0);
++	shadow_metrics_record_mem_free_region(ktime_get_ns() - start_ns);
+ 
+ out:
+ 	return err;
+@@ -1165,7 +1191,8 @@ int kbase_alloc_phy_pages_helper(struct kbase_mem_phy_alloc *alloc, size_t nr_pa
+ 	/* Check if we have enough pages requested so we can allocate a large
+ 	 * page (512 * 4KB = 2MB )
+ 	 */
+-	if (kbase_is_large_pages_enabled() && nr_left >= NUM_PAGES_IN_2MB_LARGE_PAGE) {
++	if (!kctx->padex_context_handle && kbase_is_large_pages_enabled() &&
++	    nr_left >= NUM_PAGES_IN_2MB_LARGE_PAGE) {
+ 		size_t nr_lp = nr_left / NUM_PAGES_IN_2MB_LARGE_PAGE;
+ 
+ 		res = kbase_mem_pool_alloc_pages(&kctx->mem_pools.large[alloc->group_id],
+@@ -2733,7 +2760,8 @@ static int kbase_jit_grow(struct kbase_context *kctx, const struct base_jit_allo
+ 	delta = info->commit_pages - reg->gpu_alloc->nents;
+ 	pages_required = delta;
+ 
+-	if (kbase_is_large_pages_enabled() && pages_required >= NUM_PAGES_IN_2MB_LARGE_PAGE) {
++	if (!kctx->padex_context_handle && kbase_is_large_pages_enabled() &&
++	    pages_required >= NUM_PAGES_IN_2MB_LARGE_PAGE) {
+ 		pool = &kctx->mem_pools.large[kctx->jit_group_id];
+ 		/* Round up to number of 2 MB pages required */
+ 		pages_required += (NUM_PAGES_IN_2MB_LARGE_PAGE - 1);
+@@ -2753,7 +2781,8 @@ static int kbase_jit_grow(struct kbase_context *kctx, const struct base_jit_allo
+ 	 * pool lock to prevent another thread from allocating from the pool
+ 	 * between the grow and allocation.
+ 	 */
+-	while (kbase_mem_pool_size(pool) < pages_required) {
++	while (!kctx->padex_context_handle &&
++	       kbase_mem_pool_size(pool) < pages_required) {
+ 		size_t pool_delta = pages_required - kbase_mem_pool_size(pool);
+ 		int ret;
+ 
+@@ -3024,7 +3053,7 @@ struct kbase_va_region *kbase_jit_allocate(struct kbase_context *kctx,
+ 	if (!jit_allow_allocate(kctx, info, ignore_pressure_limit))
+ 		return NULL;
+ 
+-	if (kbase_is_large_pages_enabled()) {
++	if (!kctx->padex_context_handle && kbase_is_large_pages_enabled()) {
+ 		/* Preallocate memory for the sub-allocation structs */
+ 		for (i = 0; i != ARRAY_SIZE(prealloc_sas); ++i) {
+ 			prealloc_sas[i] = kmalloc(sizeof(*prealloc_sas[i]), GFP_KERNEL);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c b/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+index 7801441..92f13da 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_linux.c
+@@ -34,6 +34,7 @@
+ #include <linux/dma-buf.h>
+ #include <linux/shrinker.h>
+ #include <linux/cache.h>
++#include <linux/ktime.h>
+ #include <linux/memory_group_manager.h>
+ #include <linux/math64.h>
+ #include <linux/migrate.h>
+@@ -47,6 +48,7 @@
+ #include <mali_kbase_trace_gpu_mem.h>
+ #include <mali_kbase_reset_gpu.h>
+ #include <linux/version_compat_defs.h>
++#include <shadow/shadow_metrics.h>
+ 
+ #if ((KERNEL_VERSION(5, 3, 0) <= LINUX_VERSION_CODE) || \
+      (KERNEL_VERSION(5, 0, 0) > LINUX_VERSION_CODE))
+@@ -2349,6 +2351,10 @@ static void kbase_cpu_vm_open(struct vm_area_struct *vma)
+ static void kbase_cpu_vm_close(struct vm_area_struct *vma)
+ {
+ 	struct kbase_cpu_mapping *map = vma->vm_private_data;
++	struct kbase_device *kbdev;
++	pid_t kctx_tgid;
++	pid_t kctx_pid;
++	u64 start_ns;
+ 
+ 	KBASE_DEBUG_ASSERT(map);
+ 	KBASE_DEBUG_ASSERT(map->count > 0);
+@@ -2359,16 +2365,32 @@ static void kbase_cpu_vm_close(struct vm_area_struct *vma)
+ 
+ 	KBASE_DEBUG_ASSERT(map->kctx);
+ 	KBASE_DEBUG_ASSERT(map->alloc);
++	kbdev = map->kctx->kbdev;
++	kctx_tgid = map->kctx->tgid;
++	kctx_pid = map->kctx->pid;
++	start_ns = ktime_get_ns();
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_CPU_VM_CLOSE_ENTER,
++					 kctx_tgid,
++					 (u64)(uintptr_t)map->region, 0, 0);
+ 
+ 	kbase_gpu_vm_lock_with_pmode_sync(map->kctx);
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_CPU_VM_CLOSE_LOCKED,
++					 kctx_tgid,
++					 (u64)(uintptr_t)map->region, 0, 0);
+ 
+ 	if (map->free_on_close) {
+ 		KBASE_DEBUG_ASSERT(kbase_bits_to_zone(map->region->flags) == SAME_VA_ZONE);
+ 		/* Avoid freeing memory on the process death which results in
+ 		 * GPU Page Fault. Memory will be freed in kbase_destroy_context
+ 		 */
+-		if (!is_process_exiting(vma))
++		if (!is_process_exiting(vma)) {
++			shadow_metrics_record_free_stage(
++				SHADOW_FREE_STAGE_CPU_VM_CLOSE_CALL_FREE_REGION,
++				kctx_tgid,
++				(u64)(uintptr_t)map->region,
++				map->region ? map->region->nr_pages : 0, 0);
+ 			kbase_mem_free_region(map->kctx, map->region);
++		}
+ 	}
+ 
+ 	list_del(&map->mappings_list);
+@@ -2379,6 +2401,9 @@ static void kbase_cpu_vm_close(struct vm_area_struct *vma)
+ 	kbase_mem_phy_alloc_put(map->alloc);
+ 	kbase_file_dec_cpu_mapping_count(map->kctx->kfile);
+ 	kfree(map);
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_CPU_VM_CLOSE_DONE,
++					 current->tgid, 0, 0, 0);
++	shadow_metrics_record_cpu_vm_close(ktime_get_ns() - start_ns);
+ }
+ 
+ static struct kbase_aliased *get_aliased_alloc(struct vm_area_struct *vma,
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c b/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c
+index 26ddeed..799d74e 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_migrate.c
+@@ -44,11 +44,10 @@ const int kbase_page_migration_enabled;
+  * without support for page migration.
+  */
+ #else
+-/* -1 as default, 0 when manually set as off and 1 when manually set as on */
+-int kbase_page_migration_enabled = -1;
++int kbase_page_migration_enabled;
+ module_param(kbase_page_migration_enabled, int, 0444);
+ MODULE_PARM_DESC(kbase_page_migration_enabled,
+-		 "Explicitly enable or disable page migration with 1 or 0 respectively.");
++		 "Page migration is forced off for PaDEx static context pools.");
+ #endif /* !IS_ENABLED(CONFIG_PAGE_MIGRATION_SUPPORT) */
+ 
+ KBASE_EXPORT_TEST_API(kbase_page_migration_enabled);
+@@ -667,21 +666,10 @@ void kbase_mem_migrate_init(struct kbase_device *kbdev)
+ #else
+ 	struct kbase_mem_migrate *mem_migrate = &kbdev->mem_migrate;
+ 
+-	/* Page migration support compiled in, either explicitly or
+-	 * by default, so the default behaviour is to follow the choice
+-	 * of large pages if not selected at insmod. Check insmod parameter
+-	 * integer for a negative value to see if insmod parameter was
+-	 * passed in at all (it will override the default negative value).
+-	 */
+-	if (kbase_page_migration_enabled < 0) {
+-		if (kbase_is_large_pages_enabled())
+-			static_branch_enable(&page_migration_static_key);
+-	} else {
+-		dev_info(kbdev->dev, "Page migration support explicitly %s at insmod.",
+-			 kbase_page_migration_enabled ? "enabled" : "disabled");
+-		if (kbase_page_migration_enabled)
+-			static_branch_enable(&page_migration_static_key);
+-	}
++	if (kbase_page_migration_enabled)
++		dev_warn(kbdev->dev,
++			 "PaDEx ignores kbase_page_migration_enabled: static context pools are not migratable");
++	kbase_page_migration_enabled = 0;
+ 
+ 	spin_lock_init(&mem_migrate->free_pages_lock);
+ 	INIT_LIST_HEAD(&mem_migrate->free_pages_list);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c b/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c
+index 5984730..9f8a237 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_pool.c
+@@ -20,12 +20,16 @@
+  */
+ 
+ #include <mali_kbase.h>
++#include "shadow/shadow_metrics.h"
++#include "shadow/shadow_smc_call.h"
+ #include <linux/mm.h>
++#include <linux/ktime.h>
+ #include <linux/migrate.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/highmem.h>
+ #include <linux/spinlock.h>
+ #include <linux/shrinker.h>
++#include <linux/sizes.h>
+ #include <linux/atomic.h>
+ #include <linux/version.h>
+ #if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
+@@ -34,6 +38,14 @@
+ #include <linux/signal.h>
+ #endif
+ 
++#define KBASE_SECURE_MEM_BASE        ((phys_addr_t)0x41000000UL)
++#define KBASE_SECURE_MEM_TOTAL       ((phys_addr_t)0x40000000UL)
++#define KBASE_SECURE_ALLOC_CHUNK_BYTES ((size_t)SZ_8M)
++#define KBASE_SECURE_ALLOC_CHUNK_PAGES (KBASE_SECURE_ALLOC_CHUNK_BYTES / PAGE_SIZE)
++#define is_secure_phys(pa) \
++	((pa) >= KBASE_SECURE_MEM_BASE && \
++	 (pa) <  KBASE_SECURE_MEM_BASE + KBASE_SECURE_MEM_TOTAL)
++
+ #define pool_dbg(pool, format, ...)                                              \
+ 	dev_dbg(pool->kbdev->dev, "%s-pool [%zu/%zu]: " format,                  \
+ 		(pool->next_pool) ? "kctx" : "kbdev", kbase_mem_pool_size(pool), \
+@@ -42,6 +54,198 @@
+ #define NOT_DIRTY false
+ #define NOT_RECLAIMED false
+ 
++static inline bool kbase_mem_pool_is_kctx_pool(const struct kbase_mem_pool *pool)
++{
++	return pool->next_pool != NULL;
++}
++
++static inline bool kbase_mem_pool_uses_padex(const struct kbase_mem_pool *pool)
++{
++	return kbase_mem_pool_is_kctx_pool(pool) && pool->padex_context_handle != 0U;
++}
++
++struct kbase_secure_extent {
++	struct list_head link;
++	phys_addr_t start;
++	size_t nr_pages;
++	size_t freed_pages;
++	u64 context_handle;
++};
++
++static LIST_HEAD(kbase_secure_extents);
++static DEFINE_SPINLOCK(kbase_secure_extents_lock);
++
++static size_t kbase_mem_pool_secure_chunk_pages(const struct kbase_mem_pool *pool,
++						size_t remaining_pages)
++{
++	size_t chunk_pages = min(remaining_pages, (size_t)KBASE_SECURE_ALLOC_CHUNK_PAGES);
++
++	if (!pool->order)
++		return chunk_pages;
++
++	chunk_pages = round_down(chunk_pages, (size_t)(1u << pool->order));
++	if (!chunk_pages)
++		chunk_pages = (size_t)(1u << pool->order);
++
++	return min(chunk_pages, remaining_pages);
++}
++
++static int kbase_secure_extent_add(u64 context_handle, phys_addr_t start,
++				   size_t nr_pages)
++{
++	struct kbase_secure_extent *extent;
++	unsigned long flags;
++
++	extent = kzalloc(sizeof(*extent), GFP_ATOMIC);
++	if (!extent)
++		return -ENOMEM;
++
++	extent->start = start;
++	extent->nr_pages = nr_pages;
++	extent->context_handle = context_handle;
++	INIT_LIST_HEAD(&extent->link);
++
++	spin_lock_irqsave(&kbase_secure_extents_lock, flags);
++	list_add_tail(&extent->link, &kbase_secure_extents);
++	spin_unlock_irqrestore(&kbase_secure_extents_lock, flags);
++
++	return 0;
++}
++
++static void kbase_secure_extent_release(phys_addr_t phys, size_t freed_pages)
++{
++	struct kbase_secure_extent *extent = NULL, *found = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&kbase_secure_extents_lock, flags);
++	list_for_each_entry(extent, &kbase_secure_extents, link) {
++		phys_addr_t end = extent->start + (extent->nr_pages * PAGE_SIZE);
++
++		if (phys >= extent->start && phys < end) {
++			extent->freed_pages += freed_pages;
++			if (extent->freed_pages >= extent->nr_pages) {
++				list_del(&extent->link);
++				found = extent;
++			}
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&kbase_secure_extents_lock, flags);
++
++	if (!extent) {
++		pr_warn("PaDEx: secure extent not found for phys=0x%llx\n",
++			(unsigned long long)phys);
++		return;
++	}
++
++	if (found) {
++		shadow_metrics_record_secure_free_extent(found->nr_pages);
++		if (shadow_smc_ctx_mem_free(found->context_handle,
++					    (uintptr_t)found->start))
++			pr_warn("PaDEx: secure extent free rejected handle=0x%llx phys=0x%llx\n",
++				(unsigned long long)found->context_handle,
++				(unsigned long long)found->start);
++		kfree(found);
++	}
++}
++
++static size_t kbase_mem_pool_secure_alloc_pages(struct kbase_mem_pool *pool,
++						size_t nr_small_pages,
++						struct tagged_addr *pages)
++{
++	size_t i = 0;
++	size_t chunk_pages;
++
++	shadow_metrics_record_secure_request(nr_small_pages);
++	if (!pool->padex_context_handle)
++		return 0;
++
++	while (i != nr_small_pages) {
++		phys_addr_t phys;
++
++		chunk_pages = kbase_mem_pool_secure_chunk_pages(pool, nr_small_pages - i);
++		phys = (phys_addr_t)shadow_smc_ctx_mem_alloc(pool->padex_context_handle,
++						      chunk_pages * PAGE_SIZE);
++
++		if (!phys)
++			break;
++
++		if (kbase_secure_extent_add(pool->padex_context_handle, phys,
++					    chunk_pages)) {
++			(void)shadow_smc_ctx_mem_free(pool->padex_context_handle,
++						      (uintptr_t)phys);
++			shadow_metrics_record_secure_failure(chunk_pages);
++			break;
++		}
++		shadow_metrics_record_secure_extent(chunk_pages);
++
++		if (pool->order) {
++			uint j;
++			size_t huge_pages = chunk_pages >> pool->order;
++			size_t h;
++
++			for (h = 0; h < huge_pages; h++) {
++				phys_addr_t chunk_phys =
++					phys + (h * ((phys_addr_t)PAGE_SIZE << pool->order));
++
++				pages[i++] = as_tagged_tag(chunk_phys, HUGE_PAGE | HUGE_HEAD);
++				for (j = 1; j < (1u << pool->order) && i != nr_small_pages; j++)
++					pages[i++] = as_tagged_tag(chunk_phys + PAGE_SIZE * j,
++								   HUGE_PAGE);
++			}
++		} else {
++			size_t p;
++
++			for (p = 0; p < chunk_pages; p++)
++				pages[i++] = as_tagged(phys + (p * PAGE_SIZE));
++		}
++	}
++
++	if (i != nr_small_pages)
++		shadow_metrics_record_secure_failure(nr_small_pages - i);
++
++	return i;
++}
++
++static void kbase_mem_pool_secure_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
++					     struct tagged_addr *pages)
++{
++	size_t i;
++	u64 start_ns = ktime_get_ns();
++
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_SECURE_POOL_FREE_ENTER,
++					 current->tgid, 0, nr_pages, 0);
++
++	for (i = 0; i < nr_pages; i++) {
++		size_t freed_pages = 1;
++		phys_addr_t phys;
++
++		if (unlikely(!is_valid_addr(pages[i])))
++			continue;
++
++		if (is_huge(pages[i]) && !is_huge_head(pages[i])) {
++			pages[i] = as_tagged(KBASE_INVALID_PHYSICAL_ADDRESS);
++			continue;
++		}
++
++		phys = as_phys_addr_t(pages[i]);
++		if (is_huge_head(pages[i]))
++			freed_pages = (size_t)(1u << pool->order);
++
++		if (is_secure_phys(phys))
++			kbase_secure_extent_release(phys, freed_pages);
++
++		pages[i] = as_tagged(KBASE_INVALID_PHYSICAL_ADDRESS);
++
++		if (((i & 0xff) == 0xff) && !in_atomic())
++			cond_resched();
++	}
++
++	shadow_metrics_record_free_stage(SHADOW_FREE_STAGE_SECURE_POOL_FREE_EXIT,
++					 current->tgid, 0, nr_pages, 0);
++	shadow_metrics_record_secure_pool_free(ktime_get_ns() - start_ns);
++}
++
+ /**
+  * can_alloc_page() - Check if the current thread can allocate a physical page
+  *
+@@ -390,6 +594,9 @@ int kbase_mem_pool_grow(struct kbase_mem_pool *pool, size_t nr_to_grow,
+ 	size_t i;
+ 	const bool alloc_from_kthread = !!(current->flags & PF_KTHREAD);
+ 
++	if (kbase_mem_pool_uses_padex(pool))
++		return 0;
++
+ 	kbase_mem_pool_lock(pool);
+ 
+ 	pool->dont_reclaim = true;
+@@ -535,6 +742,7 @@ int kbase_mem_pool_init(struct kbase_mem_pool *pool, const struct kbase_mem_pool
+ 	}
+ 
+ 	pool->cur_size = 0;
++	pool->padex_context_handle = 0U;
+ 	pool->max_size = kbase_mem_pool_config_get_max_size(config);
+ 	pool->order = order;
+ 	pool->group_id = group_id;
+@@ -586,6 +794,11 @@ void kbase_mem_pool_term(struct kbase_mem_pool *pool)
+ 
+ 	kbase_mem_pool_lock(pool);
+ 	pool->max_size = 0;
++	if (kbase_mem_pool_is_kctx_pool(pool) && kbase_mem_pool_is_empty(pool)) {
++		kbase_mem_pool_unlock(pool);
++		pool_dbg(pool, "terminated (empty secure kctx pool)\n");
++		return;
++	}
+ 
+ 	if (next_pool && !kbase_mem_pool_is_full(next_pool)) {
+ 		/* Spill to next pool (may overspill) */
+@@ -622,6 +835,8 @@ void kbase_mem_pool_term(struct kbase_mem_pool *pool)
+ 	list_for_each_entry_safe(p, tmp, &free_list, lru) {
+ 		list_del_init(&p->lru);
+ 		kbase_mem_pool_free_page(pool, p);
++		if ((++i & 0xff) == 0xff)
++			cond_resched();
+ 	}
+ 
+ 	/* Freeing of pages will be deferred when page migration is enabled. */
+@@ -632,7 +847,7 @@ void kbase_mem_pool_term(struct kbase_mem_pool *pool)
+ 	 */
+ 	if (kbase_is_page_migration_enabled()) {
+ 		while (atomic_read(&pool->isolation_in_progress_cnt))
+-			cpu_relax();
++			cond_resched();
+ 	}
+ 	pool_dbg(pool, "terminated\n");
+ }
+@@ -725,6 +940,13 @@ int kbase_mem_pool_alloc_pages(struct kbase_mem_pool *pool, size_t nr_small_page
+ 	pool_dbg(pool, "alloc_pages(small=%zu):\n", nr_small_pages);
+ 	pool_dbg(pool, "alloc_pages(internal=%zu):\n", nr_pages_internal);
+ 
++	if (kbase_mem_pool_uses_padex(pool)) {
++		i = kbase_mem_pool_secure_alloc_pages(pool, nr_small_pages, pages);
++		if (i != nr_small_pages && !partial_allowed)
++			goto err_rollback;
++		goto done;
++	}
++
+ 	/* Get pages from this pool */
+ 	kbase_mem_pool_lock(pool);
+ 	nr_from_pool = min(nr_pages_internal, kbase_mem_pool_size(pool));
+@@ -745,18 +967,7 @@ int kbase_mem_pool_alloc_pages(struct kbase_mem_pool *pool, size_t nr_small_page
+ 	}
+ 	kbase_mem_pool_unlock(pool);
+ 
+-	if (i != nr_small_pages && pool->next_pool) {
+-		/* Allocate via next pool */
+-		err = kbase_mem_pool_alloc_pages(pool->next_pool, nr_small_pages - i, pages + i,
+-						 partial_allowed, page_owner);
+-
+-		if (err < 0)
+-			goto err_rollback;
+-
+-		i += (size_t)err;
+-	} else {
+-		/* Get any remaining pages from kernel */
+-		while (i != nr_small_pages) {
++	while (i != nr_small_pages) {
+ 			if (unlikely(!can_alloc_page(pool, page_owner)))
+ 				goto err_rollback;
+ 
+@@ -781,7 +992,6 @@ int kbase_mem_pool_alloc_pages(struct kbase_mem_pool *pool, size_t nr_small_page
+ 			} else {
+ 				pages[i++] = as_tagged(page_to_phys(p));
+ 			}
+-		}
+ 	}
+ 
+ done:
+@@ -810,6 +1020,9 @@ int kbase_mem_pool_alloc_pages_locked(struct kbase_mem_pool *pool, size_t nr_sma
+ 	pool_dbg(pool, "alloc_pages_locked(small=%zu):\n", nr_small_pages);
+ 	pool_dbg(pool, "alloc_pages_locked(internal=%zu):\n", nr_pages_internal);
+ 
++	if (kbase_mem_pool_uses_padex(pool))
++		return (int)kbase_mem_pool_secure_alloc_pages(pool, nr_small_pages, pages);
++
+ 	if (kbase_mem_pool_size(pool) < nr_pages_internal) {
+ 		pool_dbg(pool, "Failed alloc\n");
+ 		return -ENOMEM;
+@@ -912,15 +1125,19 @@ static void kbase_mem_pool_add_array_locked(struct kbase_mem_pool *pool, size_t
+ void kbase_mem_pool_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
+ 			       struct tagged_addr *pages, bool dirty, bool reclaimed)
+ {
+-	struct kbase_mem_pool *next_pool = pool->next_pool;
+ 	struct page *p;
+ 	size_t nr_to_pool;
+-	LIST_HEAD(to_pool_list);
+ 	size_t i = 0;
+ 	bool pages_released = false;
+ 
+ 	pool_dbg(pool, "free_pages(%zu):\n", nr_pages);
+ 
++	if (kbase_mem_pool_uses_padex(pool)) {
++		kbase_mem_pool_secure_free_pages(pool, nr_pages, pages);
++		pool_dbg(pool, "free_pages(%zu) done (secure)\n", nr_pages);
++		return;
++	}
++
+ 	if (!reclaimed) {
+ 		/* Add to this pool */
+ 		nr_to_pool = kbase_mem_pool_capacity(pool);
+@@ -930,18 +1147,11 @@ void kbase_mem_pool_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
+ 
+ 		i += nr_to_pool;
+ 
+-		if (i != nr_pages && next_pool) {
+-			/* Spill to next pool (may overspill) */
+-			nr_to_pool = kbase_mem_pool_capacity(next_pool);
+-			nr_to_pool = min(nr_pages - i, nr_to_pool);
+-
+-			kbase_mem_pool_add_array(next_pool, nr_to_pool, pages + i, true, dirty);
+-			i += nr_to_pool;
+-		}
+ 	}
+ 
+-	/* Free any remaining pages to kernel */
+ 	for (; i < nr_pages; i++) {
++		phys_addr_t pa;
++
+ 		if (unlikely(!is_valid_addr(pages[i])))
+ 			continue;
+ 
+@@ -949,11 +1159,17 @@ void kbase_mem_pool_free_pages(struct kbase_mem_pool *pool, size_t nr_pages,
+ 			pages[i] = as_tagged(KBASE_INVALID_PHYSICAL_ADDRESS);
+ 			continue;
+ 		}
+-		p = as_page(pages[i]);
+ 
+-		kbase_mem_pool_free_page(pool, p);
++		pa = as_phys_addr_t(pages[i]);
++		if (!is_secure_phys(pa)) {
++			p = as_page(pages[i]);
++			kbase_mem_pool_free_page(pool, p);
++			pages_released = true;
++		} else {
++			pr_warn("PaDEx: unmanaged pool contains protected phys=0x%llx\n",
++				(unsigned long long)pa);
++		}
+ 		pages[i] = as_tagged(KBASE_INVALID_PHYSICAL_ADDRESS);
+-		pages_released = true;
+ 	}
+ 
+ 	/* Freeing of pages will be deferred when page migration is enabled. */
+@@ -968,7 +1184,6 @@ void kbase_mem_pool_free_pages_locked(struct kbase_mem_pool *pool, size_t nr_pag
+ {
+ 	struct page *p;
+ 	size_t nr_to_pool;
+-	LIST_HEAD(to_pool_list);
+ 	size_t i = 0;
+ 	bool pages_released = false;
+ 
+@@ -976,6 +1191,12 @@ void kbase_mem_pool_free_pages_locked(struct kbase_mem_pool *pool, size_t nr_pag
+ 
+ 	pool_dbg(pool, "free_pages_locked(%zu):\n", nr_pages);
+ 
++	if (kbase_mem_pool_uses_padex(pool)) {
++		kbase_mem_pool_secure_free_pages(pool, nr_pages, pages);
++		pool_dbg(pool, "free_pages_locked(%zu) done (secure)\n", nr_pages);
++		return;
++	}
++
+ 	if (!reclaimed) {
+ 		/* Add to this pool */
+ 		nr_to_pool = kbase_mem_pool_capacity(pool);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c b/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
+index 1b224f7..c5d4db1 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.c
+@@ -80,6 +80,17 @@ int kbase_mem_pool_group_init(struct kbase_mem_pool_group *const mem_pools,
+ 	return err;
+ }
+ 
++void kbase_mem_pool_group_set_padex_handle(struct kbase_mem_pool_group *const mem_pools,
++					   u64 handle)
++{
++	int gid;
++
++	for (gid = 0; gid < MEMORY_GROUP_MANAGER_NR_GROUPS; ++gid) {
++		mem_pools->small[gid].padex_context_handle = handle;
++		mem_pools->large[gid].padex_context_handle = handle;
++	}
++}
++
+ void kbase_mem_pool_group_mark_dying(struct kbase_mem_pool_group *const mem_pools)
+ {
+ 	int gid;
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.h b/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.h
+index cb69eab..99f140a 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.h
++++ b/drivers/gpu/arm/midgard/mali_kbase_mem_pool_group.h
+@@ -90,6 +90,9 @@ int kbase_mem_pool_group_init(struct kbase_mem_pool_group *mem_pools, struct kba
+ 			      const struct kbase_mem_pool_group_config *configs,
+ 			      struct kbase_mem_pool_group *next_pools);
+ 
++void kbase_mem_pool_group_set_padex_handle(struct kbase_mem_pool_group *mem_pools,
++					   u64 handle);
++
+ /**
+  * kbase_mem_pool_group_mark_dying - Mark a set of memory pools as dying
+  *
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_regs_history_debugfs.c b/drivers/gpu/arm/midgard/mali_kbase_regs_history_debugfs.c
+index 4e7d6fe..4d040a8 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_regs_history_debugfs.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_regs_history_debugfs.c
+@@ -111,6 +111,7 @@ void kbase_io_history_add(struct kbase_io_history *h, void __iomem const *addr,
+ 	if (unlikely(!h->count))
+ 		h->count = h->size;
+ 
++
+ 	spin_unlock_irqrestore(&h->lock, flags);
+ }
+ 
+@@ -133,8 +134,8 @@ void kbase_io_history_dump(struct kbase_device *kbdev)
+ 		struct kbase_io_access *io = &h->buf[(h->count - iters + i) % h->size];
+ 		char const access = (io->addr & 1) ? 'w' : 'r';
+ 
+-		dev_err(kbdev->dev, "%6zu: %c: reg 0x%16pK val %08x\n", i, access,
+-			(void *)(io->addr & ~(uintptr_t)0x1), io->value);
++		dev_err(kbdev->dev, "%6zu: %c: reg 0x%016lx val %08x\n", i, access,
++			(unsigned long)(io->addr & ~(uintptr_t)0x1), io->value);
+ 	}
+ 
+ 	spin_unlock_irqrestore(&h->lock, flags);
+@@ -191,8 +192,8 @@ static int regs_history_show(struct seq_file *sfile, void *data)
+ 		struct kbase_io_access *io = &h->buf[(h->count - iters + i) % h->size];
+ 		char const access = (io->addr & 1) ? 'w' : 'r';
+ 
+-		seq_printf(sfile, "%6zu: %c: reg 0x%16pK val %08x\n", i, access,
+-			   (void *)(io->addr & ~(uintptr_t)0x1), io->value);
++		seq_printf(sfile, "%6zu: %c: reg 0x%016lx val %08x\n", i, access,
++			   (unsigned long)(io->addr & ~(uintptr_t)0x1), io->value);
+ 	}
+ 
+ 	spin_unlock_irqrestore(&h->lock, flags);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_softjobs.c b/drivers/gpu/arm/midgard/mali_kbase_softjobs.c
+index e344918..1e83a65 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_softjobs.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_softjobs.c
+@@ -40,6 +40,7 @@
+ #include <linux/kernel.h>
+ #include <linux/cache.h>
+ #include <linux/version_compat_defs.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ #if !MALI_USE_CSF
+ /**
+@@ -246,7 +247,9 @@ void kbasep_complete_triggered_soft_events(struct kbase_context *kctx, u64 evt)
+ 
+ 				katom->event_code = BASE_JD_EVENT_DONE;
+ 				INIT_WORK(&katom->work, kbasep_soft_event_complete_job);
+-				queue_work(kctx->jctx.job_done_wq, &katom->work);
++				padex_core_queue_context_work(kctx,
++							   kctx->jctx.job_done_wq,
++							   &katom->work);
+ 			} else {
+ 				/* There are still other waiting jobs, we cannot
+ 				 * cancel the timer yet.
+@@ -363,7 +366,8 @@ static void kbase_fence_debug_timeout(struct kbase_jd_atom *katom)
+ 	if (work) {
+ 		work->katom = katom;
+ 		INIT_WORK(&work->work, kbase_fence_debug_wait_timeout_worker);
+-		queue_work(kctx->jctx.job_done_wq, &work->work);
++		padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++					      &work->work);
+ 	}
+ }
+ #endif /* CONFIG_MALI_FENCE_DEBUG */
+@@ -396,7 +400,9 @@ void kbasep_soft_job_timeout_worker(struct timer_list *timer)
+ 
+ 			katom->event_code = BASE_JD_EVENT_JOB_CANCELLED;
+ 			INIT_WORK(&katom->work, kbasep_soft_event_complete_job);
+-			queue_work(kctx->jctx.job_done_wq, &katom->work);
++			padex_core_queue_context_work(kctx,
++						   kctx->jctx.job_done_wq,
++						   &katom->work);
+ 			break;
+ #ifdef CONFIG_MALI_FENCE_DEBUG
+ 		case BASE_JD_REQ_SOFT_FENCE_WAIT:
+@@ -1309,7 +1315,9 @@ void kbase_jit_retry_pending_alloc(struct kbase_context *kctx)
+ 		if (kbase_jit_allocate_process(pending_atom) == 0) {
+ 			/* Atom has completed */
+ 			INIT_WORK(&pending_atom->work, kbasep_jit_finish_worker);
+-			queue_work(kctx->jctx.job_done_wq, &pending_atom->work);
++			padex_core_queue_context_work(kctx,
++						   kctx->jctx.job_done_wq,
++						   &pending_atom->work);
+ 		}
+ 		KBASE_TLSTREAM_TL_EVENT_ATOM_SOFTJOB_END(kctx->kbdev, pending_atom);
+ 		kbase_kinstr_jm_atom_sw_stop(pending_atom);
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_sync_file.c b/drivers/gpu/arm/midgard/mali_kbase_sync_file.c
+index ce375d1..b27974a 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_sync_file.c
++++ b/drivers/gpu/arm/midgard/mali_kbase_sync_file.c
+@@ -37,6 +37,7 @@
+ #include <linux/sync_file.h>
+ #include <linux/slab.h>
+ #include <linux/version_compat_defs.h>
++#include <shadow/padex_core_mgr.h>
+ 
+ static const struct file_operations stream_fops = { .owner = THIS_MODULE };
+ 
+@@ -170,7 +171,8 @@ static void kbase_fence_wait_callback(struct dma_fence *fence, struct dma_fence_
+ 	 * sync_timeline_signal. So we simply defer the work.
+ 	 */
+ 	INIT_WORK(&katom->work, kbase_sync_fence_wait_worker);
+-	queue_work(kctx->jctx.job_done_wq, &katom->work);
++	padex_core_queue_context_work(kctx, kctx->jctx.job_done_wq,
++				      &katom->work);
+ }
+ 
+ int kbase_sync_fence_in_wait(struct kbase_jd_atom *katom)
+diff --git a/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_jm.c b/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_jm.c
+index 1b2df11..eb2f770 100644
+--- a/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_jm.c
++++ b/drivers/gpu/arm/midgard/mmu/backend/mali_kbase_mmu_jm.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <mali_kbase.h>
++#include <shadow/padex_core_mgr.h>
+ #include <gpu/mali_kbase_gpu_fault.h>
+ #include <mali_kbase_hwaccess_jm.h>
+ #include <device/mali_kbase_device.h>
+@@ -238,10 +239,12 @@ static void kbase_mmu_interrupt_process(struct kbase_device *kbdev, struct kbase
+ 		 * We need to switch to UNMAPPED mode - but we do this in a
+ 		 * worker so that we can sleep
+ 		 */
+-		WARN_ON(!queue_work(as->pf_wq, &as->work_busfault));
++		WARN_ON(!padex_core_queue_context_work(kctx, as->pf_wq,
++						       &as->work_busfault));
+ 		atomic_inc(&kbdev->faults_pending);
+ 	} else {
+-		WARN_ON(!queue_work(as->pf_wq, &as->work_pagefault));
++		WARN_ON(!padex_core_queue_context_work(kctx, as->pf_wq,
++						       &as->work_pagefault));
+ 		atomic_inc(&kbdev->faults_pending);
+ 	}
+ 
+diff --git a/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c b/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c
+index 2783e04..64b3c26 100644
+--- a/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c
++++ b/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu.c
+@@ -162,8 +162,13 @@ static void mmu_flush_invalidate_as(struct kbase_device *kbdev, struct kbase_as
+ 	mutex_lock(&kbdev->mmu_hw_mutex);
+ 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+ 
+-	if (kbdev->pm.backend.gpu_ready && kbase_mmu_hw_do_flush(kbdev, as, op_param))
+-		dev_err(kbdev->dev, "Flush for GPU page table update did not complete");
++	if (kbdev->pm.backend.gpu_ready) {
++		int flush_err;
++
++		flush_err = kbase_mmu_hw_do_flush(kbdev, as, op_param);
++		if (flush_err)
++			dev_err(kbdev->dev, "Flush for GPU page table update did not complete");
++	}
+ 
+ 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+ 	mutex_unlock(&kbdev->mmu_hw_mutex);
+@@ -215,9 +220,7 @@ static void mmu_flush_invalidate(struct kbase_device *kbdev, struct kbase_contex
+ 
+ 		if (ctx_is_in_runpool) {
+ 			KBASE_DEBUG_ASSERT(kctx->as_nr != KBASEP_AS_NR_INVALID);
+-
+ 			mmu_flush_invalidate_as(kbdev, &kbdev->as[kctx->as_nr], op_param);
+-
+ 			release_ctx(kbdev, kctx);
+ 		}
+ 	}
+@@ -246,8 +249,10 @@ static void mmu_flush_invalidate_on_gpu_ctrl(struct kbase_device *kbdev, struct
+ 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+ 
+ 	if (kbdev->pm.backend.gpu_ready && (!kctx || kctx->as_nr >= 0)) {
++		int flush_err;
+ 		as_nr = kctx ? kctx->as_nr : as_nr;
+-		if (kbase_mmu_hw_do_flush_on_gpu_ctrl(kbdev, &kbdev->as[as_nr], op_param))
++		flush_err = kbase_mmu_hw_do_flush_on_gpu_ctrl(kbdev, &kbdev->as[as_nr], op_param);
++		if (flush_err)
+ 			dev_err(kbdev->dev, "Flush for GPU page table update did not complete");
+ 	}
+ 
+@@ -776,6 +781,37 @@ static bool page_fault_try_alloc(struct kbase_context *kctx, struct kbase_va_reg
+ 		return false;
+ 	}
+ 
++	if (kctx->padex_context_handle) {
++		struct tagged_addr *gpu_pages;
++
++		root_pool = &kctx->mem_pools.small[region->gpu_alloc->group_id];
++		*grow_2mb_pool = false;
++		*pages_to_grow = 0;
++		kbase_mem_pool_lock(root_pool);
++		gpu_pages = kbase_alloc_phy_pages_helper_locked(
++			region->gpu_alloc, root_pool, new_pages, &prealloc_sas[0]);
++		if (!gpu_pages) {
++			kbase_mem_pool_unlock(root_pool);
++			return false;
++		}
++		if (region->gpu_alloc != region->cpu_alloc) {
++			struct tagged_addr *cpu_pages;
++
++			cpu_pages = kbase_alloc_phy_pages_helper_locked(
++				region->cpu_alloc, root_pool, new_pages,
++				&prealloc_sas[1]);
++			if (!cpu_pages) {
++				kbase_free_phy_pages_helper_locked(
++					region->gpu_alloc, root_pool, gpu_pages,
++					new_pages);
++				kbase_mem_pool_unlock(root_pool);
++				return false;
++			}
++		}
++		kbase_mem_pool_unlock(root_pool);
++		return true;
++	}
++
+ 	if (kbase_is_large_pages_enabled() && new_pages >= NUM_PAGES_IN_2MB_LARGE_PAGE) {
+ 		root_pool = &kctx->mem_pools.large[region->gpu_alloc->group_id];
+ 		*grow_2mb_pool = true;
+@@ -3057,7 +3093,6 @@ static int mmu_teardown_pages(struct kbase_device *kbdev, struct kbase_mmu_table
+ 	if (mmu_flush_cache_on_gpu_ctrl(kbdev) && phys &&
+ 	    nr_phys_pages <= KBASE_PA_RANGE_THRESHOLD_NR_PAGES)
+ 		flush_op = KBASE_MMU_OP_FLUSH_PT;
+-
+ 	mutex_lock(&mmut->mmu_lock);
+ 
+ 	err = kbase_mmu_teardown_pgd_pages(kbdev, mmut, vpfn, nr_virt_pages, &dirty_pgds,
+@@ -3081,8 +3116,9 @@ static int mmu_teardown_pages(struct kbase_device *kbdev, struct kbase_mmu_table
+ 	 * updated before releasing the lock to protect against concurrent
+ 	 * requests to migrate the pages, if they have been isolated.
+ 	 */
+-	if (kbase_is_page_migration_enabled() && phys && !ignore_page_migration)
++	if (kbase_is_page_migration_enabled() && phys && !ignore_page_migration) {
+ 		kbase_mmu_progress_migration_on_teardown(kbdev, phys, nr_phys_pages);
++	}
+ 
+ 	kbase_mmu_free_pgds_list(kbdev, mmut);
+ 
+diff --git a/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c b/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
+index 85062f2..9264027 100644
+--- a/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
++++ b/drivers/gpu/arm/midgard/mmu/mali_kbase_mmu_hw_direct.c
+@@ -26,6 +26,7 @@
+ #include <mali_kbase_mem.h>
+ #include <mali_kbase_reset_gpu.h>
+ #include <mmu/mali_kbase_mmu_hw.h>
++#include <shadow/shadow_metrics.h>
+ #include <tl/mali_kbase_tracepoints.h>
+ #include <linux/delay.h>
+ 
+@@ -192,11 +193,14 @@ static int wait_ready(struct kbase_device *kbdev, unsigned int as_nr)
+ static int write_cmd(struct kbase_device *kbdev, unsigned int as_nr, u32 cmd)
+ {
+ 	/* write AS_COMMAND when MMU is ready to accept another command */
+-	const int status = wait_ready(kbdev, as_nr);
++	int status;
+ 
+-	if (likely(status == 0))
++	status = wait_ready(kbdev, as_nr);
++
++	if (likely(status == 0)) {
+ 		kbase_reg_write32(kbdev, MMU_AS_OFFSET(as_nr, COMMAND),
+ 				  AS_COMMAND_COMMAND_SET(0U, cmd));
++	}
+ 	else if (status == -EBUSY) {
+ 		dev_dbg(kbdev->dev,
+ 			"Skipped the wait for AS_ACTIVE bit for as %u, before sending MMU command %u",
+@@ -410,11 +414,15 @@ static int mmu_hw_do_lock_no_wait(struct kbase_device *kbdev, struct kbase_as *a
+ 				  const struct kbase_mmu_hw_op_param *op_param)
+ {
+ 	int ret;
++	u64 start_ns = ktime_get_ns();
+ 
+ 	ret = mmu_hw_set_lock_addr(kbdev, as->number, lock_addr, op_param);
+ 
+-	if (likely(!ret))
++	if (likely(!ret)) {
+ 		ret = write_cmd(kbdev, as->number, AS_COMMAND_COMMAND_LOCK);
++		if (!ret)
++			shadow_metrics_record_as_lock(ktime_get_ns() - start_ns);
++	}
+ 
+ 	return ret;
+ }
+@@ -547,8 +555,9 @@ int kbase_mmu_hw_do_flush(struct kbase_device *kbdev, struct kbase_as *as,
+ 	ret = write_cmd(kbdev, as->number, mmu_cmd);
+ 
+ 	/* Wait for the command to complete */
+-	if (likely(!ret))
++	if (likely(!ret)) {
+ 		ret = wait_ready(kbdev, as->number);
++	}
+ 
+ 	if (likely(!ret)) {
+ 		mmu_command_instr(kbdev, op_param->kctx_id, mmu_cmd, lock_addr,
+@@ -556,11 +565,11 @@ int kbase_mmu_hw_do_flush(struct kbase_device *kbdev, struct kbase_as *as,
+ #if MALI_USE_CSF
+ 		if (flush_op == KBASE_MMU_OP_FLUSH_MEM &&
+ 		    kbdev->pm.backend.apply_hw_issue_TITANHW_2938_wa &&
+-		    kbdev->pm.backend.l2_state == KBASE_L2_PEND_OFF)
++		    kbdev->pm.backend.l2_state == KBASE_L2_PEND_OFF) {
+ 			ret = wait_l2_power_trans_complete(kbdev);
++		}
+ #endif
+ 	}
+-
+ 	return ret;
+ }
+ 
+diff --git a/drivers/gpu/arm/midgard/platform/Kconfig b/drivers/gpu/arm/midgard/platform/Kconfig
+index 0e7de69..0ed1b14 100644
+--- a/drivers/gpu/arm/midgard/platform/Kconfig
++++ b/drivers/gpu/arm/midgard/platform/Kconfig
+@@ -20,7 +20,6 @@
+ 
+ # Add your platform specific Kconfig file here
+ #
+-# "$(MALI_KCONFIG_EXT_PREFIX)drivers/gpu/arm/midgard/platform/xxx/Kconfig"
+ #
+ # Where xxx is the platform name is the name set in MALI_PLATFORM_NAME
+ #
+diff --git a/include/uapi/gpu/arm/midgard/mali_kbase_ioctl.h b/include/uapi/gpu/arm/midgard/mali_kbase_ioctl.h
+index d60745f..9b98476 100644
+--- a/include/uapi/gpu/arm/midgard/mali_kbase_ioctl.h
++++ b/include/uapi/gpu/arm/midgard/mali_kbase_ioctl.h
+@@ -642,6 +642,9 @@ union kbase_ioctl_kinstr_prfcnt_setup {
+ #define KBASE_IOCTL_KINSTR_PRFCNT_SETUP \
+ 	_IOWR(KBASE_IOCTL_TYPE, 57, union kbase_ioctl_kinstr_prfcnt_setup)
+ 
++#define KBASE_IOCTL_INIT_MMIO_COUNT _IO(KBASE_IOCTL_TYPE, 58)
++#define KBASE_IOCTL_RESET_MMIO_COUNT _IO(KBASE_IOCTL_TYPE, 59)
++
+ /***************
+  * test ioctls *
+  ***************/

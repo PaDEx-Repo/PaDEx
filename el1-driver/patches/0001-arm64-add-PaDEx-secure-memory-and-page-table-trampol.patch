@@ -1,0 +1,453 @@
+From 1932fd02338cba97d2e8b0c42a249e89db0e0bdf Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 1/5] arm64: add PaDEx secure memory and page-table trampoline
+
+---
+ arch/arm64/include/asm/pgtable-trampoline.h | 112 +++++++++++
+ arch/arm64/include/asm/pgtable.h            |  63 +-----
+ arch/arm64/kernel/smp.c                     |   5 +
+ arch/arm64/mm/Makefile                      |   3 +-
+ arch/arm64/mm/secure_mem.c                  | 204 ++++++++++++++++++++
+ 5 files changed, 332 insertions(+), 55 deletions(-)
+ create mode 100644 arch/arm64/include/asm/pgtable-trampoline.h
+ create mode 100644 arch/arm64/mm/secure_mem.c
+
+diff --git a/arch/arm64/include/asm/pgtable-trampoline.h b/arch/arm64/include/asm/pgtable-trampoline.h
+new file mode 100644
+index 0000000..79bf3d9
+--- /dev/null
++++ b/arch/arm64/include/asm/pgtable-trampoline.h
+@@ -0,0 +1,101 @@
++#ifndef __ASM_PGTABLE_TRAMPOLINE_H
++#define __ASM_PGTABLE_TRAMPOLINE_H
++
++#include <linux/types.h>
++
++extern volatile uint8_t secure_stack[1 << 12];
++extern volatile uint64_t secure_stack_ptr[1];
++extern volatile uint64_t normal_stack_ptr[1];
++extern volatile uint64_t secure_spinlock;
++
++#define DISABLE_FIQ "msr daifset, #1\n"
++#define ENABLE_FIQ "msr daifclr, #1\n"
++
++#define DISABLE_IRQ "msr daifset, #2\n"
++#define ENABLE_IRQ "msr daifclr, #2\n"
++
++#define DISABLE_ASY "msr daifset, #4\n"
++#define ENABLE_ASY "msr daifclr, #4\n"
++
++#define DISABLE_DBG "msr daifset, #8\n"
++#define ENABLE_DBG "msr daifclr, #8\n"
++
++#define DISABLE_INTERRUPT \
++	DISABLE_IRQ       \
++	DISABLE_FIQ       \
++	DISABLE_ASY       \
++	DISABLE_DBG
++
++#define ENABLE_INTERRUPT \
++	ENABLE_DBG       \
++	ENABLE_ASY       \
++	ENABLE_FIQ       \
++	ENABLE_IRQ
++
++
++#define LOCK_VARS(var_name)                             \
++	"mov w8, #1\n"                                  \
++	"ldr x9, =" #var_name "\n"                      \
++	"ldaxr w7, [x9]\n"  \
++	"cmp w7, #0\n"                                  \
++	"bne 16\n"                                      \
++	"stlxr w7, w8, [x9]\n"   \
++	"cmp w7, #0\n"                                  \
++	"beq 12\n"                                      \
++	"wfe\n"                                         \
++	"b -36\n"                        \
++	"mov x7, x7\n"
++
++#define UNLOCK_VARS(var_name)      \
++	"mov w8, #0\n"             \
++	"ldr x9, =" #var_name "\n" \
++	"str w8, [x9]\n"
++
++#define LOCK_VARS_ALL LOCK_VARS(secure_spinlock)
++
++#define UNLOCK_VARS_ALL UNLOCK_VARS(secure_spinlock)
++
++#define SWITCH_TO_SECURE_STACK         \
++	"mov x10, sp\n"                \
++	"ldr x12, =normal_stack_ptr\n" \
++	"str x10, [x12]\n"             \
++	"ldr x11, =secure_stack_ptr\n" \
++	"ldr x11, [x11]\n"             \
++	"stp x29, x30, [x11, #-16]\n" \
++	"sub x11, x11, #16\n"       \
++	"mov sp, x11\n"
++
++#define SWITCH_BACK_TO_NORMAL_STACK    \
++	"ldr x10, =secure_stack_ptr\n" \
++	"ldr x10, [x10]\n"             \
++	"ldp x29, x30, [x10, #-16]\n"   \
++	"ldr x11, =normal_stack_ptr\n" \
++	"ldr x11, [x11]\n"             \
++	"mov sp, x11\n"
++
++#define SECURE_ENTRY      \
++	DISABLE_INTERRUPT \
++	LOCK_VARS_ALL     \
++	SWITCH_TO_SECURE_STACK
++
++#define SECURE_EXIT                 \
++	SWITCH_BACK_TO_NORMAL_STACK \
++	UNLOCK_VARS_ALL             \
++	ENABLE_INTERRUPT
++
++#define DMA_BAR_START 0xE804B000
++#define DMA_BAR_SIZE 0x00001000
++#define DMA_BAR_END (DMA_BAR_START + DMA_BAR_SIZE - 1)
++#define GPU_BAR_START 0xE82C0000
++#define GPU_BAR_SIZE 0x00004000
++#define GPU_BAR_END (GPU_BAR_START + GPU_BAR_SIZE - 1)
++
++#include <linux/set_memory.h>
++
++#include <asm/page-def.h>
++
++int check_secure_memory_range(uint64_t phys_addr);
++void set_dma_bar_readonly(void);
++void set_gpu_bar_readonly(void);
++
++#endif
+\ No newline at end of file
+diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
+index b4bbeed..3f627d3 100644
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -35,6 +35,10 @@
+ #include <linux/sched.h>
+ #include <linux/page_table_check.h>
+ 
++#include <asm/pgtable-trampoline.h>
++
++extern int enable_hermes;
++
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ #define __HAVE_ARCH_FLUSH_PMD_TLB_RANGE
+ 
+@@ -260,19 +264,8 @@ static inline pte_t pte_mkdevmap(pte_t pte)
+ 	return set_pte_bit(pte, __pgprot(PTE_DEVMAP | PTE_SPECIAL));
+ }
+ 
+-static inline void set_pte(pte_t *ptep, pte_t pte)
+-{
+-	WRITE_ONCE(*ptep, pte);
++void set_pte(pte_t *ptep, pte_t pte);
+ 
+-	/*
+-	 * Only if the new pte is valid and kernel, otherwise TLB maintenance
+-	 * or update_mmu_cache() have the necessary barriers.
+-	 */
+-	if (pte_valid_not_user(pte)) {
+-		dsb(ishst);
+-		isb();
+-	}
+-}
+ 
+ extern void __sync_icache_dcache(pte_t pteval);
+ 
+@@ -607,7 +600,7 @@ static inline bool pud_table(pud_t pud) { return true; }
+ 
+ extern pgd_t init_pg_dir[PTRS_PER_PGD];
+ extern pgd_t init_pg_end[];
+-extern pgd_t swapper_pg_dir[PTRS_PER_PGD];
++extern pgd_t swapper_pg_dir[PTRS_PER_PGD] __attribute__((section(".secure")));
+ extern pgd_t idmap_pg_dir[PTRS_PER_PGD];
+ extern pgd_t tramp_pg_dir[PTRS_PER_PGD];
+ extern pgd_t reserved_pg_dir[PTRS_PER_PGD];
+@@ -620,22 +613,8 @@ static inline bool in_swapper_pgdir(void *addr)
+ 	        ((unsigned long)swapper_pg_dir & PAGE_MASK);
+ }
+ 
+-static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
+-{
+-#ifdef __PAGETABLE_PMD_FOLDED
+-	if (in_swapper_pgdir(pmdp)) {
+-		set_swapper_pgd((pgd_t *)pmdp, __pgd(pmd_val(pmd)));
+-		return;
+-	}
+-#endif /* __PAGETABLE_PMD_FOLDED */
+-
+-	WRITE_ONCE(*pmdp, pmd);
++void set_pmd(pmd_t *pmdp, pmd_t pmd);
+ 
+-	if (pmd_valid(pmd)) {
+-		dsb(ishst);
+-		isb();
+-	}
+-}
+ 
+ static inline void pmd_clear(pmd_t *pmdp)
+ {
+@@ -682,23 +661,8 @@ static inline unsigned long pmd_page_vaddr(pmd_t pmd)
+ #define pud_valid(pud)		pte_valid(pud_pte(pud))
+ #define pud_user(pud)		pte_user(pud_pte(pud))
+ 
++void set_pud(pud_t *pudp, pud_t pud);
+ 
+-static inline void set_pud(pud_t *pudp, pud_t pud)
+-{
+-#ifdef __PAGETABLE_PUD_FOLDED
+-	if (in_swapper_pgdir(pudp)) {
+-		set_swapper_pgd((pgd_t *)pudp, __pgd(pud_val(pud)));
+-		return;
+-	}
+-#endif /* __PAGETABLE_PUD_FOLDED */
+-
+-	WRITE_ONCE(*pudp, pud);
+-
+-	if (pud_valid(pud)) {
+-		dsb(ishst);
+-		isb();
+-	}
+-}
+ 
+ static inline void pud_clear(pud_t *pudp)
+ {
+@@ -749,17 +713,8 @@ static inline pmd_t *pud_pgtable(pud_t pud)
+ #define p4d_bad(p4d)		(!(p4d_val(p4d) & 2))
+ #define p4d_present(p4d)	(p4d_val(p4d))
+ 
+-static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)
+-{
+-	if (in_swapper_pgdir(p4dp)) {
+-		set_swapper_pgd((pgd_t *)p4dp, __pgd(p4d_val(p4d)));
+-		return;
+-	}
++void set_p4d(p4d_t *p4dp, p4d_t p4d);
+ 
+-	WRITE_ONCE(*p4dp, p4d);
+-	dsb(ishst);
+-	isb();
+-}
+ 
+ static inline void p4d_clear(p4d_t *p4dp)
+ {
+diff --git a/arch/arm64/mm/Makefile b/arch/arm64/mm/Makefile
+index ff1e800..bf91374 100644
+--- a/arch/arm64/mm/Makefile
++++ b/arch/arm64/mm/Makefile
+@@ -2,7 +2,8 @@
+ obj-y				:= dma-mapping.o extable.o fault.o init.o \
+ 				   cache.o copypage.o flush.o \
+ 				   ioremap.o mmap.o pgd.o mmu.o \
+-				   context.o proc.o pageattr.o
++				   context.o proc.o pageattr.o \
++				   secure_mem.o
+ obj-$(CONFIG_HUGETLB_PAGE)	+= hugetlbpage.o
+ obj-$(CONFIG_PTDUMP_CORE)	+= ptdump.o
+ obj-$(CONFIG_PTDUMP_DEBUGFS)	+= ptdump_debugfs.o
+diff --git a/arch/arm64/mm/secure_mem.c b/arch/arm64/mm/secure_mem.c
+new file mode 100644
+index 0000000..cd5779d
+--- /dev/null
++++ b/arch/arm64/mm/secure_mem.c
+@@ -0,0 +1,197 @@
++#include <linux/types.h>
++#include <linux/printk.h>
++#include <linux/padex_core_policy.h>
++#include <linux/smp.h>
++#include <asm/pgtable.h>
++#include <asm/pgtable-trampoline.h>
++
++volatile uint8_t secure_stack[1 << 12]
++	__attribute__((aligned(16), section(".secure")));
++volatile uint64_t secure_stack_ptr[1] __attribute__((section(".secure")));
++volatile uint64_t normal_stack_ptr[1] __attribute__((section(".secure")));
++volatile uint64_t secure_spinlock __attribute__((section(".secure")));
++
++static __always_inline bool padex_hermes_pin_core(void)
++{
++	if (!READ_ONCE(enable_hermes))
++		return false;
++	if (get_cpu() == PADEX_HERMES_CORE)
++		return true;
++	put_cpu();
++	return false;
++}
++
++static __always_inline void padex_hermes_unpin_core(void)
++{
++	put_cpu();
++}
++
++void set_pte(pte_t *ptep, pte_t pte)
++{
++	bool use_hermes = padex_hermes_pin_core();
++
++	if (use_hermes) {
++		asm(SECURE_ENTRY);
++
++		if (check_secure_memory_range((uint64_t)__pte_to_phys(pte))) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++			return;
++		}
++	}
++
++	WRITE_ONCE(*ptep, pte);
++
++	if (pte_valid_not_user(pte)) {
++		dsb(ishst);
++		isb();
++	}
++
++	if (use_hermes) {
++		asm(SECURE_EXIT);
++		padex_hermes_unpin_core();
++	}
++}
++
++void set_pmd(pmd_t *pmdp, pmd_t pmd)
++{
++	bool use_hermes = padex_hermes_pin_core();
++
++	if (use_hermes) {
++		asm(SECURE_ENTRY);
++
++		if (check_secure_memory_range((uint64_t)__pmd_to_phys(pmd))) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++			return;
++		}
++	}
++
++#ifdef __PAGETABLE_PMD_FOLDED
++	if (in_swapper_pgdir(pmdp)) {
++		set_swapper_pgd((pgd_t *)pmdp, __pgd(pmd_val(pmd)));
++		if (use_hermes) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++		}
++		return;
++	}
++#endif
++
++	WRITE_ONCE(*pmdp, pmd);
++
++	if (pmd_valid(pmd)) {
++		dsb(ishst);
++		isb();
++	}
++
++	if (use_hermes) {
++		asm(SECURE_EXIT);
++		padex_hermes_unpin_core();
++	}
++}
++
++#if CONFIG_PGTABLE_LEVELS > 2
++
++void set_pud(pud_t *pudp, pud_t pud)
++{
++	bool use_hermes = padex_hermes_pin_core();
++
++	if (use_hermes) {
++		asm(SECURE_ENTRY);
++
++		if (check_secure_memory_range((uint64_t)__pud_to_phys(pud))) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++			return;
++		}
++	}
++
++#ifdef __PAGETABLE_PUD_FOLDED
++	if (in_swapper_pgdir(pudp)) {
++		set_swapper_pgd((pgd_t *)pudp, __pgd(pud_val(pud)));
++		if (use_hermes) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++		}
++		return;
++	}
++#endif
++
++	WRITE_ONCE(*pudp, pud);
++
++	if (pud_valid(pud)) {
++		dsb(ishst);
++		isb();
++	}
++
++	if (use_hermes) {
++		asm(SECURE_EXIT);
++		padex_hermes_unpin_core();
++	}
++}
++
++#endif
++
++#if CONFIG_PGTABLE_LEVELS > 3
++
++void set_p4d(p4d_t *p4dp, p4d_t p4d)
++{
++	bool use_hermes = padex_hermes_pin_core();
++
++	if (use_hermes) {
++		asm(SECURE_ENTRY);
++
++		if (check_secure_memory_range((uint64_t)__p4d_to_phys(p4d))) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++			return;
++		}
++	}
++
++	if (in_swapper_pgdir(p4dp)) {
++		set_swapper_pgd((pgd_t *)p4dp, __pgd(p4d_val(p4d)));
++		if (use_hermes) {
++			asm(SECURE_EXIT);
++			padex_hermes_unpin_core();
++		}
++		return;
++	}
++
++	WRITE_ONCE(*p4dp, p4d);
++	dsb(ishst);
++	isb();
++
++	if (use_hermes) {
++		asm(SECURE_EXIT);
++		padex_hermes_unpin_core();
++	}
++}
++
++#endif
++
++int check_secure_memory_range(uint64_t phys_addr)
++{
++	if ((phys_addr >= DMA_BAR_START && phys_addr <= DMA_BAR_END) ||
++	    (phys_addr >= GPU_BAR_START && phys_addr <= GPU_BAR_END)) {
++		pr_err("PaDEx: blocked page table mapping into protected MMIO range: 0x%llx\n", phys_addr);
++		return -1;
++	}
++	return 0;
++}
++
++void set_dma_bar_readonly(void)
++{
++	unsigned long start = DMA_BAR_START;
++	unsigned long size = DMA_BAR_END - DMA_BAR_START;
++	unsigned long npages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
++	set_memory_ro(start, npages);
++}
++
++void set_gpu_bar_readonly(void)
++{
++	unsigned long start = GPU_BAR_START;
++	unsigned long size = GPU_BAR_END - GPU_BAR_START;
++	unsigned long npages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
++	set_memory_ro(start, npages);
++}

@@ -1,0 +1,5 @@
+0001-arm64-add-PaDEx-secure-memory-and-page-table-trampol.patch
+0002-kernel-reserve-PaDEx-CMA-pool-and-DMA-carveout.patch
+0003-arm64-dts-describe-PaDEx-GPU-carveout-on-HiKey960.patch
+0004-mali-add-PaDEx-shadow-MMIO-core.patch
+0005-mali-integrate-PaDEx-context-manager-and-MMIO-shadow.patch

@@ -1,0 +1,2930 @@
+From a8fb1a9fa6c2e4d6cb632c0a50d17caaef74fa05 Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 4/5] mali: add PaDEx shadow MMIO core
+
+---
+ drivers/gpu/arm/midgard/shadow/Kbuild         |   7 +
+ drivers/gpu/arm/midgard/shadow/asm_util.S     |  69 ++
+ .../gpu/arm/midgard/shadow/padex_core_mgr.c   | 471 ++++++++++++
+ .../gpu/arm/midgard/shadow/padex_core_mgr.h   |  68 ++
+ drivers/gpu/arm/midgard/shadow/shadow_debug.c | 691 ++++++++++++++++++
+ drivers/gpu/arm/midgard/shadow/shadow_debug.h |  37 +
+ .../gpu/arm/midgard/shadow/shadow_debugfs.c   | 213 ++++++
+ .../gpu/arm/midgard/shadow/shadow_debugfs.h   |  15 +
+ .../gpu/arm/midgard/shadow/shadow_gpu_mmio.c  | 154 ++++
+ .../gpu/arm/midgard/shadow/shadow_gpu_mmio.h  |  63 ++
+ .../gpu/arm/midgard/shadow/shadow_metrics.c   | 389 ++++++++++
+ .../gpu/arm/midgard/shadow/shadow_metrics.h   | 124 ++++
+ .../gpu/arm/midgard/shadow/shadow_smc_call.S  | 272 +++++++
+ .../gpu/arm/midgard/shadow/shadow_smc_call.h  | 338 +++++++++
+ 14 files changed, 2911 insertions(+)
+ create mode 100644 drivers/gpu/arm/midgard/shadow/Kbuild
+ create mode 100644 drivers/gpu/arm/midgard/shadow/asm_util.S
+ create mode 100644 drivers/gpu/arm/midgard/shadow/padex_core_mgr.c
+ create mode 100644 drivers/gpu/arm/midgard/shadow/padex_core_mgr.h
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_debug.c
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_debug.h
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_debugfs.c
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_debugfs.h
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.c
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.h
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_metrics.c
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_metrics.h
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_smc_call.S
+ create mode 100644 drivers/gpu/arm/midgard/shadow/shadow_smc_call.h
+
+diff --git a/drivers/gpu/arm/midgard/shadow/Kbuild b/drivers/gpu/arm/midgard/shadow/Kbuild
+new file mode 100644
+index 0000000..3677c52
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/Kbuild
+@@ -0,0 +1,7 @@
++mali_kbase-y += \
++    shadow/shadow_gpu_mmio.o \
++    shadow/shadow_smc_call.o \
++    shadow/shadow_metrics.o \
++    shadow/padex_core_mgr.o \
++    shadow/shadow_debug.o \
++    shadow/shadow_debugfs.o
+diff --git a/drivers/gpu/arm/midgard/shadow/asm_util.S b/drivers/gpu/arm/midgard/shadow/asm_util.S
+new file mode 100644
+index 0000000..fb67c3b
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/asm_util.S
+@@ -0,0 +1,69 @@
++#define BTI(...)
++#define UNWIND(...)
++
++	.macro FUNC name colon section=default align=4 _bti=default
++	.ifc	\section\(),default
++	.section .text
++	.else
++	.section \section , "ax" , %progbits
++	.endif
++	.global \name
++	.type \name , %function
++	.balign \align
++	\name \colon
++UNWIND(	.fnstart)
++	.ifc	\_bti\(),default
++BTI(	bti	c)
++	.endif
++	.endm
++
++    .macro LOCAL_FUNC name colon section=default align=4 _bti=default
++	.ifc	\section\(),default
++	.section .text
++	.else
++	.section \section , "ax" , %progbits
++	.endif
++	.type \name , %function
++	.balign \align
++	\name \colon
++UNWIND(	.fnstart)
++	.ifc	\_bti\(),default
++BTI(	bti	c)
++	.endif
++	.endm
++
++    .macro WEAK_FUNC name colon section=default align=4 _bti=default
++	.ifc	\section\(),default
++	.section .text
++	.else
++	.section \section , "ax" , %progbits
++	.endif
++	.weak \name
++	.type \name , %function
++	.balign \align
++	\name \colon
++UNWIND(	.fnstart)
++	.ifc	\_bti\(),default
++BTI(	bti	c)
++	.endif
++	.endm
++
++	.macro END_FUNC name
++UNWIND(	.fnend)
++	.size \name , .-\name
++	.endm
++
++	.macro DATA name colon
++	.global \name
++	.type \name , %object
++	\name \colon
++	.endm
++
++	.macro LOCAL_DATA name colon
++	.type \name , %object
++	\name \colon
++	.endm
++
++	.macro END_DATA name
++	.size \name , .-\name
++	.endm
+diff --git a/drivers/gpu/arm/midgard/shadow/padex_core_mgr.c b/drivers/gpu/arm/midgard/shadow/padex_core_mgr.c
+new file mode 100644
+index 0000000..0542e70
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/padex_core_mgr.c
+@@ -0,0 +1,468 @@
++// SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
++
++#include <mali_kbase.h>
++
++#include <linux/cpu.h>
++#include <linux/cpuhotplug.h>
++#include <linux/errno.h>
++#include <linux/interrupt.h>
++#include <linux/sched.h>
++#include <linux/workqueue.h>
++
++#include <shadow/padex_core_mgr.h>
++#include <shadow/shadow_gpu_mmio.h>
++#include <shadow/shadow_smc_call.h>
++
++#define PADEX_CONTEXT_HANDLE_SLOT_MASK 0xffULL
++#define PADEX_CONTEXT_HANDLE_CORE_SHIFT 8U
++#define PADEX_CONTEXT_HANDLE_CORE_MASK 0xffULL
++
++#define PADEX_CONTEXT_HANDLE_SLOT(handle) \
++	((u32)(((handle) & PADEX_CONTEXT_HANDLE_SLOT_MASK) - 1ULL))
++#define PADEX_CONTEXT_HANDLE_CORE(handle) \
++	((u32)(((handle) >> PADEX_CONTEXT_HANDLE_CORE_SHIFT) & \
++	       PADEX_CONTEXT_HANDLE_CORE_MASK))
++
++struct padex_core_smc_request {
++	u64 argument;
++	u64 argument2;
++	u64 argument3;
++	u64 argument4;
++	u32 selector;
++};
++
++static int padex_cpuhp_state = CPUHP_INVALID;
++static u32 padex_context_key_by_core[PADEX_MANAGED_CORE_COUNT];
++
++static int padex_core_offline(unsigned int cpu)
++{
++	if (cpu < PADEX_MANAGED_CORE_COUNT && !cpuhp_tasks_frozen)
++		return -EBUSY;
++
++	return 0;
++}
++
++int padex_core_manager_init(void)
++{
++	unsigned int core;
++	int state;
++
++	for (core = 0U; core < PADEX_MANAGED_CORE_COUNT; core++) {
++		if (!cpu_possible(core) || !cpu_online(core))
++			return -ENODEV;
++	}
++	memset(padex_context_key_by_core, 0, sizeof(padex_context_key_by_core));
++
++	state = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
++					  "gpu/padex:online", NULL,
++					  padex_core_offline);
++	if (state < 0)
++		return state;
++	padex_cpuhp_state = state;
++	return 0;
++}
++
++void padex_core_manager_term(void)
++{
++	if (padex_cpuhp_state != CPUHP_INVALID) {
++		cpuhp_remove_state_nocalls(padex_cpuhp_state);
++		padex_cpuhp_state = CPUHP_INVALID;
++	}
++	memset(padex_context_key_by_core, 0, sizeof(padex_context_key_by_core));
++}
++
++static long padex_core_shadow_init_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return shadow_smc_init((unsigned long)request->argument);
++}
++
++static long padex_core_shadow_exit_on_hermes(void *data)
++{
++	(void)data;
++	shadow_smc_exit();
++	return 0;
++}
++
++static long padex_core_shadow_bind_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return shadow_smc_ctx_shadow_bind(request->argument,
++					  (pid_t)request->argument2,
++					  (pid_t)request->argument3,
++					  (uintptr_t)request->argument4);
++}
++
++static long padex_core_shadow_unbind_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return shadow_smc_ctx_shadow_unbind(request->argument);
++}
++
++static long padex_core_alloc_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return shadow_smc_ctx_alloc((u32)request->argument);
++}
++
++static long padex_core_release_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return shadow_smc_ctx_release(request->argument);
++}
++
++static long padex_core_query_on_hermes(void *data)
++{
++	struct padex_core_smc_request *request = data;
++
++	return (long)shadow_smc_ctx_query((u32)request->argument,
++					  request->selector);
++}
++
++static int padex_core_smc_error(long result)
++{
++	switch (result) {
++	case -1:
++		return -EPERM;
++	case -2:
++		return -EINVAL;
++	case -3:
++		return -ENOENT;
++	case -5:
++		return -EBUSY;
++	case -6:
++		return -ENOSPC;
++	default:
++		return -EIO;
++	}
++}
++
++int padex_core_context_init(struct kbase_context *kctx)
++{
++	struct padex_core_smc_request request;
++	unsigned int core;
++	unsigned int slot;
++	long handle;
++	int err;
++
++	if (!kctx || !kctx->kfile)
++		return 0;
++	if (!cpu_online(PADEX_HERMES_CORE))
++		return -ENODEV;
++
++	request.argument = kctx->tgid;
++	request.selector = 0U;
++	handle = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_alloc_on_hermes, &request);
++	if (handle <= 0)
++		return padex_core_smc_error(handle);
++
++	slot = PADEX_CONTEXT_HANDLE_SLOT((u64)handle);
++	core = PADEX_CONTEXT_HANDLE_CORE((u64)handle);
++	if (slot >= PADEX_MAX_CONTEXTS ||
++	    (core != slot + PADEX_CONTEXT_CORE_FIRST) || !cpu_online(core)) {
++		request.argument = (u64)handle;
++		(void)work_on_cpu_safe(PADEX_HERMES_CORE,
++				       padex_core_release_on_hermes, &request);
++		return -ENODEV;
++	}
++
++	kctx->padex_context_handle = (u64)handle;
++	kctx->padex_context_slot = (u8)slot;
++	kctx->padex_core_id = (u8)core;
++	kctx->padex_owner_task = current;
++	get_task_struct(kctx->padex_owner_task);
++	cpumask_copy(&kctx->padex_saved_cpus, &current->cpus_mask);
++	kctx->padex_affinity_saved = true;
++
++	err = set_cpus_allowed_ptr(current, cpumask_of(core));
++	if (err) {
++		request.argument = kctx->padex_context_handle;
++		(void)work_on_cpu_safe(PADEX_HERMES_CORE,
++				       padex_core_release_on_hermes, &request);
++		put_task_struct(kctx->padex_owner_task);
++		kctx->padex_owner_task = NULL;
++		kctx->padex_affinity_saved = false;
++		kctx->padex_context_handle = 0U;
++		return err;
++	}
++	WRITE_ONCE(padex_context_key_by_core[core],
++		   PADEX_SHADOW_KEY_BASE + slot);
++
++	dev_info(kctx->kbdev->dev,
++		 "PaDEx: context=%u slot=%u core=%u handle=0x%llx\n",
++		 kctx->id, slot, core,
++		 (unsigned long long)kctx->padex_context_handle);
++	return 0;
++}
++
++void padex_core_context_term(struct kbase_context *kctx)
++{
++	struct padex_core_smc_request request;
++	long result = 0;
++
++	if (!kctx || !kctx->padex_context_handle)
++		return;
++	if (kctx->padex_core_id < PADEX_MANAGED_CORE_COUNT)
++		WRITE_ONCE(padex_context_key_by_core[kctx->padex_core_id], 0U);
++
++	request.argument = kctx->padex_context_handle;
++	request.selector = 0U;
++	result = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_release_on_hermes, &request);
++	if (result)
++		dev_err(kctx->kbdev->dev,
++			"PaDEx: context=%u release failed: %ld\n",
++			kctx->id, result);
++
++	if (kctx->padex_affinity_saved && kctx->padex_owner_task) {
++		int err = set_cpus_allowed_ptr(kctx->padex_owner_task,
++					       &kctx->padex_saved_cpus);
++
++		if (err)
++			dev_warn(kctx->kbdev->dev,
++				 "PaDEx: context=%u affinity restore failed: %d\n",
++				 kctx->id, err);
++	}
++	if (kctx->padex_owner_task)
++		put_task_struct(kctx->padex_owner_task);
++
++	kctx->padex_owner_task = NULL;
++	kctx->padex_affinity_saved = false;
++	kctx->padex_context_handle = 0U;
++	kctx->padex_context_slot = 0xffU;
++	kctx->padex_core_id = 0xffU;
++}
++
++int padex_core_scope_enter(struct kbase_context *kctx,
++			   struct padex_core_scope *scope)
++{
++	int err;
++
++	if (!scope)
++		return -EINVAL;
++	scope->active = false;
++	if (!kctx || !kctx->padex_context_handle)
++		return 0;
++	if (kctx->padex_core_id >= PADEX_MANAGED_CORE_COUNT ||
++	    !cpu_online(kctx->padex_core_id))
++		return -ENODEV;
++
++	cpumask_copy(&scope->saved_cpus, &current->cpus_mask);
++	err = set_cpus_allowed_ptr(current, cpumask_of(kctx->padex_core_id));
++	if (!err)
++		scope->active = true;
++	return err;
++}
++
++void padex_core_scope_exit(struct kbase_context *kctx,
++			   struct padex_core_scope *scope)
++{
++	int err;
++
++	if (!scope || !scope->active)
++		return;
++	scope->active = false;
++	err = set_cpus_allowed_ptr(current, &scope->saved_cpus);
++	if (err && kctx)
++		dev_warn(kctx->kbdev->dev,
++			 "PaDEx: context=%u affinity restore failed: %d\n",
++			 kctx->id, err);
++}
++
++bool padex_core_queue_context_work(struct kbase_context *kctx,
++				   struct workqueue_struct *wq,
++				   struct work_struct *work)
++{
++	if (kctx && kctx->padex_context_handle &&
++	    kctx->padex_core_id < PADEX_MANAGED_CORE_COUNT)
++		return queue_work_on(kctx->padex_core_id, wq, work);
++
++	return queue_work(wq, work);
++}
++
++bool padex_core_queue_hermes_work(struct workqueue_struct *wq,
++				  struct work_struct *work)
++{
++	return queue_work_on(PADEX_HERMES_CORE, wq, work);
++}
++
++bool padex_core_schedule_hermes_work(struct work_struct *work)
++{
++	return schedule_work_on(PADEX_HERMES_CORE, work);
++}
++
++int padex_core_bind_irq_to_hermes(unsigned int irq)
++{
++	return irq_set_affinity_and_hint(irq, cpumask_of(PADEX_HERMES_CORE));
++}
++
++void padex_core_unbind_irq_from_hermes(unsigned int irq)
++{
++	irq_update_affinity_hint(irq, NULL);
++}
++
++u32 padex_core_hermes_id(void)
++{
++	return PADEX_HERMES_CORE;
++}
++
++u32 padex_core_context_limit(void)
++{
++	return PADEX_MAX_CONTEXTS;
++}
++
++bool padex_core_is_online(u32 core)
++{
++	return core < nr_cpu_ids && cpu_online(core);
++}
++
++static int padex_core_query_slot_field(u32 slot, u32 field, u64 *value)
++{
++	struct padex_core_smc_request request = {
++		.argument = slot,
++		.selector = field,
++	};
++	long result;
++
++	result = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_query_on_hermes, &request);
++	if (result < 0)
++		return padex_core_smc_error(result);
++	*value = (u64)result;
++	return 0;
++}
++
++int padex_core_get_slot_state(u32 slot, struct padex_core_slot_state *state)
++{
++	u64 core;
++	u64 slot_state;
++	int err;
++
++	if (!state || slot >= PADEX_MAX_CONTEXTS)
++		return -EINVAL;
++	memset(state, 0, sizeof(*state));
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_HANDLE,
++					  &state->handle);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_TAG,
++					  &state->tag);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_NSAID,
++					  &state->nsaid);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_MEMORY_BASE,
++					  &state->memory_base);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_MEMORY_SIZE,
++					  &state->memory_size);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_SHADOW_BASE,
++					  &state->shadow_base);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_SHADOW_SIZE,
++					  &state->shadow_size);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot,
++					  PADEX_CONTEXT_QUERY_ALLOCATED_BYTES,
++					  &state->allocated_bytes);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_EXTENT_COUNT,
++					  &state->extent_count);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_CORE, &core);
++	if (err)
++		return err;
++	err = padex_core_query_slot_field(slot, PADEX_CONTEXT_QUERY_STATE,
++					  &slot_state);
++	if (err)
++		return err;
++	state->core = (u32)core;
++	state->state = (u8)slot_state;
++	state->core_online = padex_core_is_online(state->core);
++	return 0;
++}
++
++u32 padex_core_current_context_key(void)
++{
++	unsigned int core = get_cpu();
++	u32 key = 0U;
++
++	if (core < PADEX_MANAGED_CORE_COUNT)
++		key = READ_ONCE(padex_context_key_by_core[core]);
++	put_cpu();
++	return key;
++}
++
++int padex_core_shadow_init(unsigned long shadow_base)
++{
++	struct padex_core_smc_request request = {
++		.argument = shadow_base,
++	};
++	long result;
++
++	if (!cpu_online(PADEX_HERMES_CORE))
++		return -ENODEV;
++	result = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_shadow_init_on_hermes, &request);
++	return result == SHADOW_SMC_INIT_OK ? 0 : -EIO;
++}
++
++void padex_core_shadow_exit(void)
++{
++	if (cpu_online(PADEX_HERMES_CORE))
++		(void)work_on_cpu_safe(PADEX_HERMES_CORE,
++				       padex_core_shadow_exit_on_hermes, NULL);
++}
++
++int padex_core_shadow_bind(struct kbase_context *kctx)
++{
++	struct padex_core_smc_request request;
++	long result;
++
++	if (!kctx || !kctx->padex_context_handle)
++		return -EINVAL;
++	if (!cpu_online(PADEX_HERMES_CORE))
++		return -ENODEV;
++	request.argument = kctx->padex_context_handle;
++	request.argument2 = kctx->shadow_owner_tgid;
++	request.argument3 = kctx->shadow_owner_pid;
++	request.argument4 = (uintptr_t)kctx->shadow_mmio;
++	request.selector = 0U;
++	result = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_shadow_bind_on_hermes, &request);
++	return result == 0 ? 0 : padex_core_smc_error(result);
++}
++
++int padex_core_shadow_unbind(struct kbase_context *kctx)
++{
++	struct padex_core_smc_request request;
++	long result;
++
++	if (!kctx || !kctx->padex_context_handle)
++		return -EINVAL;
++	if (!cpu_online(PADEX_HERMES_CORE))
++		return -ENODEV;
++	request.argument = kctx->padex_context_handle;
++	request.argument2 = 0U;
++	request.argument3 = 0U;
++	request.argument4 = 0U;
++	request.selector = 0U;
++	result = work_on_cpu_safe(PADEX_HERMES_CORE,
++				  padex_core_shadow_unbind_on_hermes, &request);
++	return result == 0 ? 0 : padex_core_smc_error(result);
++}
+diff --git a/drivers/gpu/arm/midgard/shadow/padex_core_mgr.h b/drivers/gpu/arm/midgard/shadow/padex_core_mgr.h
+new file mode 100644
+index 0000000..96bf081
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/padex_core_mgr.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++
++#ifndef _PADEX_CORE_MGR_H_
++#define _PADEX_CORE_MGR_H_
++
++#include <linux/cpumask.h>
++#include <linux/padex_core_policy.h>
++#include <linux/types.h>
++
++struct kbase_context;
++struct work_struct;
++struct workqueue_struct;
++
++struct padex_core_scope {
++	cpumask_t saved_cpus;
++	bool active;
++};
++
++struct padex_core_slot_state {
++	u64 handle;
++	u64 tag;
++	u64 nsaid;
++	u64 memory_base;
++	u64 memory_size;
++	u64 shadow_base;
++	u64 shadow_size;
++	u64 allocated_bytes;
++	u64 extent_count;
++	u32 core;
++	u8 state;
++	bool core_online;
++};
++
++int padex_core_manager_init(void);
++void padex_core_manager_term(void);
++int padex_core_context_init(struct kbase_context *kctx);
++void padex_core_context_term(struct kbase_context *kctx);
++int padex_core_scope_enter(struct kbase_context *kctx,
++			   struct padex_core_scope *scope);
++void padex_core_scope_exit(struct kbase_context *kctx,
++			   struct padex_core_scope *scope);
++bool padex_core_queue_context_work(struct kbase_context *kctx,
++				   struct workqueue_struct *wq,
++				   struct work_struct *work);
++bool padex_core_queue_hermes_work(struct workqueue_struct *wq,
++				  struct work_struct *work);
++bool padex_core_schedule_hermes_work(struct work_struct *work);
++int padex_core_bind_irq_to_hermes(unsigned int irq);
++void padex_core_unbind_irq_from_hermes(unsigned int irq);
++u32 padex_core_hermes_id(void);
++u32 padex_core_context_limit(void);
++bool padex_core_is_online(u32 core);
++int padex_core_get_slot_state(u32 slot, struct padex_core_slot_state *state);
++u32 padex_core_current_context_key(void);
++int padex_core_shadow_init(unsigned long shadow_base);
++void padex_core_shadow_exit(void);
++int padex_core_shadow_bind(struct kbase_context *kctx);
++int padex_core_shadow_unbind(struct kbase_context *kctx);
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_debug.c b/drivers/gpu/arm/midgard/shadow/shadow_debug.c
+new file mode 100644
+index 0000000..13885c9
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_debug.c
+@@ -0,0 +1,674 @@
++#include "shadow_debug.h"
++
++#define DEBUG_REG_ACCESS 0
++
++char *get_mmio_name(int reg_idx)
++{
++
++    switch (reg_idx)
++    {
++    case GPU_CONTROL_REG(GPU_ID):
++        return "GPU_ID";
++	case GPU_CONTROL_REG(GPU_STATUS):
++		return "GPU_STATUS";
++	case GPU_CONTROL_REG(GPU_IRQ_MASK):
++		return "GPU_IRQ_MASK";
++	case GPU_CONTROL_REG(GPU_IRQ_CLEAR):
++		return "GPU_IRQ_CLEAR";
++	case GPU_CONTROL_REG(GPU_COMMAND):
++		return "GPU_COMMAND";
++	case GPU_CONTROL_REG(GPU_IRQ_STATUS):
++		return "GPU_IRQ_STATUS";
++	case GPU_CONTROL_REG(SHADER_CONFIG):
++		return "SHADER_CONFIG";
++	case GPU_CONTROL_REG(TILER_CONFIG):
++		return "TILER_CONFIG";
++	case GPU_CONTROL_REG(L2_MMU_CONFIG):
++		return "L2_MMU_CONFIG";
++	case GPU_CONTROL_REG(JM_CONFIG):
++		return "JM_CONFIG";
++	case GPU_CONTROL_REG(PRFCNT_CONFIG):
++		return "PRFCNT_CONFIG";
++	case GPU_CONTROL_REG(COHERENCY_ENABLE):
++		return "COHERENCY_ENABLE";
++	case GPU_CONTROL_REG(L2_PWRON_LO):
++		return "L2_PWRON";
++	case GPU_CONTROL_REG(L2_PWROFF_LO):
++		return "L2_PWROFF";
++	case GPU_CONTROL_REG(L2_PWRTRANS_LO):
++		return "L2_PWRTRANS";
++	case GPU_CONTROL_REG(L2_READY_LO):
++		return "L2_READY";
++	case GPU_CONTROL_REG(L2_PWRACTIVE_LO):
++		return "L2_PWRACTIVE";
++	case GPU_CONTROL_REG(TILER_PWRON_LO):
++		return "TILER_PWRON";
++	case GPU_CONTROL_REG(TILER_PWROFF_LO):
++		return "TILER_PWROFF";
++	case GPU_CONTROL_REG(TILER_PWRTRANS_LO):
++		return "TILER_PWRTRANS";
++	case GPU_CONTROL_REG(TILER_READY_LO):
++		return "TILER_READY";
++	case GPU_CONTROL_REG(TILER_PWRACTIVE_LO):
++		return "TILER_PWRACTIVE";
++	case GPU_CONTROL_REG(SHADER_PWRON_LO):
++		return "SHADER_PWRON";
++	case GPU_CONTROL_REG(SHADER_PWROFF_LO):
++		return "SHADER_PWROFF";
++	case GPU_CONTROL_REG(SHADER_PWRTRANS_LO):
++		return "SHADER_PWRTRANS";
++	case GPU_CONTROL_REG(SHADER_READY_LO):
++		return "SHADER_READY";
++	case GPU_CONTROL_REG(SHADER_PWRACTIVE_LO):
++		return "SHADER_PWRACTIVE";
++	case GPU_CONTROL_REG(CYCLE_COUNT_LO):
++		return "CYCLE_COUNT";
++	case GPU_CONTROL_REG(TIMESTAMP_LO):
++		return "TIMESTAMP";
++	case GPU_CONTROL_REG(LATEST_FLUSH):
++		return "LATEST_FLUSH";
++	case JOB_CONTROL_REG(JOB_IRQ_MASK):
++		return "JOB_IRQ_MASK";
++	case JOB_CONTROL_REG(JOB_IRQ_CLEAR):
++		return "JOB_IRQ_CLEAR";
++	case JOB_CONTROL_REG(JOB_IRQ_STATUS):
++		return "JOB_IRQ_STATUS";
++	case JOB_CONTROL_REG(JOB_IRQ_RAWSTAT):
++		return "JOB_IRQ_RAWSTAT";
++	case JOB_CONTROL_REG(JOB_IRQ_JS_STATE):
++		return "JOB_IRQ_JS_STATE";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_COMMAND_NEXT):
++		return "JOB_SLOT0__JS_COMMAND_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_HEAD_NEXT_LO):
++		return "JOB_SLOT0__JS_HEAD_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_AFFINITY_NEXT_LO):
++		return "JOB_SLOT0__JS_AFFINITY_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_CONFIG_NEXT):
++		return "JOB_SLOT0__JS_CONFIG_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_FLUSH_ID_NEXT):
++		return "JOB_SLOT0__JS_FLUSH_ID_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_HEAD_LO):
++		return "JOB_SLOT0__JS_HEAD";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_TAIL_LO):
++		return "JOB_SLOT0__JS_TAIL";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_AFFINITY_LO):
++		return "JOB_SLOT0__JS_AFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_CONFIG):
++		return "JOB_SLOT0__JS_CONFIG";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_XAFFINITY):
++		return "JOB_SLOT0__JS_XAFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT0 + JS_STATUS):
++		return "JOB_SLOT0__JS_STATUS";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_COMMAND_NEXT):
++		return "JOB_SLOT1__JS_COMMAND_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_HEAD_NEXT_LO):
++		return "JOB_SLOT1__JS_HEAD_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_AFFINITY_NEXT_LO):
++		return "JOB_SLOT1__JS_AFFINITY_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_CONFIG_NEXT):
++		return "JOB_SLOT1__JS_CONFIG_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_FLUSH_ID_NEXT):
++		return "JOB_SLOT1__JS_FLUSH_ID_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_HEAD_LO):
++		return "JOB_SLOT1__JS_HEAD";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_TAIL_LO):
++		return "JOB_SLOT1__JS_TAIL";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_AFFINITY_LO):
++		return "JOB_SLOT1__JS_AFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_CONFIG):
++		return "JOB_SLOT1__JS_CONFIG";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_XAFFINITY):
++		return "JOB_SLOT1__JS_XAFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT1 + JS_STATUS):
++		return "JOB_SLOT1__JS_STATUS";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_COMMAND_NEXT):
++		return "JOB_SLOT2__JS_COMMAND_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_HEAD_NEXT_LO):
++		return "JOB_SLOT2__JS_HEAD_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_AFFINITY_NEXT_LO):
++		return "JOB_SLOT2__JS_AFFINITY_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_CONFIG_NEXT):
++		return "JOB_SLOT2__JS_CONFIG_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_FLUSH_ID_NEXT):
++		return "JOB_SLOT2__JS_FLUSH_ID_NEXT";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_HEAD_LO):
++		return "JOB_SLOT2__JS_HEAD";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_TAIL_LO):
++		return "JOB_SLOT2__JS_TAIL";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_AFFINITY_LO):
++		return "JOB_SLOT2__JS_AFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_CONFIG):
++		return "JOB_SLOT2__JS_CONFIG";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_XAFFINITY):
++		return "JOB_SLOT2__JS_XAFFINITY";
++	case JOB_CONTROL_REG(JOB_SLOT2 + JS_STATUS):
++		return "JOB_SLOT2__JS_STATUS";
++	case MMU_CONTROL_REG(MMU_IRQ_MASK):
++		return "MMU_IRQ_MASK";
++	case MMU_CONTROL_REG(MMU_IRQ_CLEAR):
++		return "MMU_IRQ_CLEAR";
++	case MMU_CONTROL_REG(MMU_IRQ_STATUS):
++		return "MMU_IRQ_STATUS";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_TRANSCFG_LO):
++		return "MMU_AS0__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_TRANSTAB_LO):
++		return "MMU_AS0__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_MEMATTR_LO):
++		return "MMU_AS0__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_STATUS):
++		return "MMU_AS0__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_COMMAND):
++		return "MMU_AS0__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS0 + AS_LOCKADDR_LO):
++		return "MMU_AS0__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_TRANSCFG_LO):
++		return "MMU_AS1__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_TRANSTAB_LO):
++		return "MMU_AS1__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_MEMATTR_LO):
++		return "MMU_AS1__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_STATUS):
++		return "MMU_AS1__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_COMMAND):
++		return "MMU_AS1__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS1 + AS_LOCKADDR_LO):
++		return "MMU_AS1__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_TRANSCFG_LO):
++		return "MMU_AS2__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_TRANSTAB_LO):
++		return "MMU_AS2__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_MEMATTR_LO):
++		return "MMU_AS2__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_STATUS):
++		return "MMU_AS2__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_COMMAND):
++		return "MMU_AS2__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS2 + AS_LOCKADDR_LO):
++		return "MMU_AS2__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_TRANSCFG_LO):
++		return "MMU_AS3__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_TRANSTAB_LO):
++		return "MMU_AS3__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_MEMATTR_LO):
++		return "MMU_AS3__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_STATUS):
++		return "MMU_AS3__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_COMMAND):
++		return "MMU_AS3__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS3 + AS_LOCKADDR_LO):
++		return "MMU_AS3__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_TRANSCFG_LO):
++		return "MMU_AS4__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_TRANSTAB_LO):
++		return "MMU_AS4__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_MEMATTR_LO):
++		return "MMU_AS4__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_STATUS):
++		return "MMU_AS4__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_COMMAND):
++		return "MMU_AS4__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS4 + AS_LOCKADDR_LO):
++		return "MMU_AS4__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_TRANSCFG_LO):
++		return "MMU_AS5__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_TRANSTAB_LO):
++		return "MMU_AS5__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_MEMATTR_LO):
++		return "MMU_AS5__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_STATUS):
++		return "MMU_AS5__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_COMMAND):
++		return "MMU_AS5__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS5 + AS_LOCKADDR_LO):
++		return "MMU_AS5__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_TRANSCFG_LO):
++		return "MMU_AS6__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_TRANSTAB_LO):
++		return "MMU_AS6__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_MEMATTR_LO):
++		return "MMU_AS6__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_STATUS):
++		return "MMU_AS6__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_COMMAND):
++		return "MMU_AS6__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS6 + AS_LOCKADDR_LO):
++		return "MMU_AS6__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_TRANSCFG_LO):
++		return "MMU_AS7__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_TRANSTAB_LO):
++		return "MMU_AS7__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_MEMATTR_LO):
++		return "MMU_AS7__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_STATUS):
++		return "MMU_AS7__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_COMMAND):
++		return "MMU_AS7__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS7 + AS_LOCKADDR_LO):
++		return "MMU_AS7__AS_LOCKADDR";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_TRANSCFG_LO):
++		return "MMU_AS8__AS_TRANSCFG";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_TRANSTAB_LO):
++		return "MMU_AS8__AS_TRANSTAB";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_MEMATTR_LO):
++		return "MMU_AS8__AS_MEMATTR";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_STATUS):
++		return "MMU_AS8__AS_STATUS";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_COMMAND):
++		return "MMU_AS8__AS_COMMAND";
++	case MMU_CONTROL_REG(MMU_AS8 + AS_LOCKADDR_LO):
++		return "MMU_AS8__AS_LOCKADDR";
++	default:
++		return "UNKNOWN";
++    }
++}
++
++char *get_gpu_command_string(u32 macro)
++{
++	switch (macro) {
++	case GPU_COMMAND_NOP:
++		return "GPU_COMMAND_NOP";
++	case GPU_COMMAND_SOFT_RESET:
++		return "GPU_COMMAND_SOFT_RESET";
++	case GPU_COMMAND_HARD_RESET:
++		return "GPU_COMMAND_HARD_RESET";
++	case GPU_COMMAND_PRFCNT_CLEAR:
++		return "GPU_COMMAND_PRFCNT_CLEAR";
++	case GPU_COMMAND_PRFCNT_SAMPLE:
++		return "GPU_COMMAND_PRFCNT_SAMPLE";
++	case GPU_COMMAND_CYCLE_COUNT_START:
++		return "GPU_COMMAND_CYCLE_COUNT_START";
++	case GPU_COMMAND_CYCLE_COUNT_STOP:
++		return "GPU_COMMAND_CYCLE_COUNT_STOP";
++	case GPU_COMMAND_CLEAN_CACHES:
++		return "GPU_COMMAND_CLEAN_CACHES";
++	case GPU_COMMAND_CLEAN_INV_CACHES:
++		return "GPU_COMMAND_CLEAN_INV_CACHES";
++	case GPU_COMMAND_SET_PROTECTED_MODE:
++		return "GPU_COMMAND_SET_PROTECTED_MODE";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++static u32 job_command_registers[] = {
++	JOB_SLOT_REG(0, JS_COMMAND), JOB_SLOT_REG(0, JS_COMMAND_NEXT),
++	JOB_SLOT_REG(1, JS_COMMAND), JOB_SLOT_REG(1, JS_COMMAND_NEXT),
++	JOB_SLOT_REG(2, JS_COMMAND), JOB_SLOT_REG(2, JS_COMMAND_NEXT),
++};
++
++static u32 mmu_command_registers[] = {
++    MMU_CONTROL_REG(MMU_AS_REG(0, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(1, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(2, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(3, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(4, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(5, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(6, AS_COMMAND)),
++    MMU_CONTROL_REG(MMU_AS_REG(7, AS_COMMAND)),
++};
++
++static u32 pwron_command_registers[] = {
++	GPU_CONTROL_REG(SHADER_PWRON_LO),
++	GPU_CONTROL_REG(TILER_PWRON_LO),
++	GPU_CONTROL_REG(L2_PWRON_LO),
++	GPU_CONTROL_REG(STACK_PWRON_LO),
++};
++
++static u32 pwroff_command_registers[] = {
++	GPU_CONTROL_REG(SHADER_PWROFF_LO),
++	GPU_CONTROL_REG(TILER_PWROFF_LO),
++	GPU_CONTROL_REG(L2_PWROFF_LO),
++	GPU_CONTROL_REG(STACK_PWROFF_LO),
++};
++
++static u32 global_config_registers[] = {
++	GPU_CONTROL_REG(COHERENCY_ENABLE),
++	GPU_CONTROL_REG(JM_CONFIG),
++	GPU_CONTROL_REG(SHADER_CONFIG),
++	GPU_CONTROL_REG(TILER_CONFIG),
++	GPU_CONTROL_REG(L2_MMU_CONFIG),
++};
++
++static u32 irq_clear_registers[] = {
++	GPU_CONTROL_REG(GPU_IRQ_CLEAR),
++	JOB_CONTROL_REG(JOB_IRQ_CLEAR),
++	MMU_CONTROL_REG(MMU_IRQ_CLEAR),
++};
++
++static u32 irq_mask_registers[] = {
++	GPU_CONTROL_REG(GPU_IRQ_MASK),
++	JOB_CONTROL_REG(JOB_IRQ_MASK),
++	MMU_CONTROL_REG(MMU_IRQ_MASK),
++};
++
++static u32 js_next_registers[] = {
++	JOB_SLOT_REG(0, JS_COMMAND_NEXT),
++	JOB_SLOT_REG(0, JS_HEAD_NEXT_LO),
++	JOB_SLOT_REG(0, JS_HEAD_NEXT_HI),
++	JOB_SLOT_REG(0, JS_AFFINITY_NEXT_LO),
++	JOB_SLOT_REG(0, JS_AFFINITY_NEXT_HI),
++	JOB_SLOT_REG(0, JS_CONFIG_NEXT),
++	JOB_SLOT_REG(0, JS_XAFFINITY_NEXT),
++	JOB_SLOT_REG(0, JS_FLUSH_ID_NEXT),
++	JOB_SLOT_REG(1, JS_COMMAND_NEXT),
++	JOB_SLOT_REG(1, JS_HEAD_NEXT_LO),
++	JOB_SLOT_REG(1, JS_HEAD_NEXT_HI),
++	JOB_SLOT_REG(1, JS_AFFINITY_NEXT_LO),
++	JOB_SLOT_REG(1, JS_AFFINITY_NEXT_HI),
++	JOB_SLOT_REG(1, JS_CONFIG_NEXT),
++	JOB_SLOT_REG(1, JS_XAFFINITY_NEXT),
++	JOB_SLOT_REG(1, JS_FLUSH_ID_NEXT),
++	JOB_SLOT_REG(2, JS_COMMAND_NEXT),
++	JOB_SLOT_REG(2, JS_HEAD_NEXT_LO),
++	JOB_SLOT_REG(2, JS_HEAD_NEXT_HI),
++	JOB_SLOT_REG(2, JS_AFFINITY_NEXT_LO),
++	JOB_SLOT_REG(2, JS_AFFINITY_NEXT_HI),
++	JOB_SLOT_REG(2, JS_CONFIG_NEXT),
++	JOB_SLOT_REG(2, JS_XAFFINITY_NEXT),
++	JOB_SLOT_REG(2, JS_FLUSH_ID_NEXT),
++};
++
++static u32 as_shared_registers32[] = {
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(0, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(1, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(2, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(3, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(4, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(5, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(6, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(7, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(8, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(9, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(10, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(11, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(12, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(13, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(14, AS_TRANSCFG_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_COMMAND)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_TRANSTAB_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_TRANSTAB_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_MEMATTR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_MEMATTR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_LOCKADDR_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_LOCKADDR_HI)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_TRANSCFG_LO)),
++	MMU_CONTROL_REG(MMU_AS_REG(15, AS_TRANSCFG_HI)),
++};
++
++static int find_idx_in_array(u32 *array, u32 target, int size)
++{
++	int i;
++
++	for (i = 0; i < size; i++) {
++		if (array[i] == target) {
++			return i;
++		}
++	}
++
++	return -1;
++}
++
++int shadow_js_command_next_slot(u32 reg_idx)
++{
++	switch (reg_idx) {
++	case JOB_SLOT_REG(0, JS_COMMAND_NEXT):
++		return 0;
++	case JOB_SLOT_REG(1, JS_COMMAND_NEXT):
++		return 1;
++	case JOB_SLOT_REG(2, JS_COMMAND_NEXT):
++		return 2;
++	default:
++		return -1;
++	}
++}
++
++int shadow_as_command_slot(u32 reg_idx)
++{
++	if (reg_idx < MMU_CONTROL_REG(MMU_AS_REG(0, AS_COMMAND)) ||
++	    reg_idx > MMU_CONTROL_REG(MMU_AS_REG(15, AS_COMMAND)))
++		return -1;
++
++	if ((reg_idx - MMU_CONTROL_REG(MMU_AS_REG(0, AS_COMMAND))) % 0x40)
++		return -1;
++
++	return (reg_idx - MMU_CONTROL_REG(MMU_AS_REG(0, AS_COMMAND))) >> 6;
++}
++
++bool shadow_is_js_next_reg(u32 reg_idx)
++{
++	return find_idx_in_array(js_next_registers, reg_idx,
++				 ARRAY_SIZE(js_next_registers)) >= 0;
++}
++
++bool shadow_is_as_shared_reg32(u32 reg_idx)
++{
++	return find_idx_in_array(as_shared_registers32, reg_idx,
++				 ARRAY_SIZE(as_shared_registers32)) >= 0;
++}
++
++bool shadow_is_as_shared_reg64(u32 reg_idx)
++{
++	return shadow_is_as_shared_reg32(reg_idx) &&
++	       shadow_is_as_shared_reg32(reg_idx + 4);
++}
++
++bool shadow_should_stage_write32(u32 reg_idx)
++{
++	return shadow_is_js_next_reg(reg_idx) ||
++	       shadow_is_as_shared_reg32(reg_idx);
++}
++
++bool shadow_should_stage_write64(u32 reg_idx)
++{
++	return shadow_is_js_next_reg(reg_idx) ||
++	       shadow_is_as_shared_reg64(reg_idx);
++}
++
++bool shadow_should_barrier_notify_write32(u32 reg_idx)
++{
++	return shadow_js_command_next_slot(reg_idx) >= 0 ||
++	       shadow_as_command_slot(reg_idx) >= 0;
++}
++
++bool shadow_should_barrier_notify_write64(u32 reg_idx)
++{
++	return shadow_as_command_slot(reg_idx) >= 0;
++}
++
++bool shadow_should_trap_write32(u32 reg_idx)
++{
++	return shadow_should_stage_write32(reg_idx) ||
++	       shadow_should_barrier_notify_write32(reg_idx);
++}
++
++bool shadow_should_trap_write64(u32 reg_idx)
++{
++	return shadow_should_stage_write64(reg_idx) ||
++	       shadow_should_barrier_notify_write64(reg_idx);
++}
++
++int is_job_command_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(job_command_registers, reg_idx, ARRAY_SIZE(job_command_registers));
++	if (idx >= 0) {
++		return idx / 2;
++	} else {
++		return idx;
++	}
++}
++
++int is_mmu_command_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(mmu_command_registers, reg_idx, ARRAY_SIZE(mmu_command_registers));
++
++	return idx;
++}
++
++int is_cfg_command_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(global_config_registers, reg_idx, ARRAY_SIZE(global_config_registers));
++
++	return idx;
++}
++
++int is_pwron_command_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(pwron_command_registers, reg_idx, ARRAY_SIZE(pwron_command_registers));
++
++	return idx;
++}
++
++int is_pwroff_command_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(pwroff_command_registers, reg_idx, ARRAY_SIZE(pwroff_command_registers));
++
++	return idx;
++}
++
++int is_irq_clear_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(irq_clear_registers, reg_idx, ARRAY_SIZE(irq_clear_registers));
++
++	return idx;
++}
++
++int is_irq_mask_reg(u32 reg_idx)
++{
++	int idx;
++
++	idx = find_idx_in_array(irq_mask_registers, reg_idx, ARRAY_SIZE(irq_mask_registers));
++
++	return idx;
++}
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_debug.h b/drivers/gpu/arm/midgard/shadow/shadow_debug.h
+new file mode 100644
+index 0000000..55633cb
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_debug.h
+@@ -0,0 +1,34 @@
++#ifndef _SHADOW_DEBUG_H_
++#define _SHADOW_DEBUG_H_
++
++
++#include <hw_access/mali_kbase_hw_access_regmap.h>
++#include <hw_access/mali_kbase_hw_access_regmap_legacy.h>
++#include <linux/types.h>
++#include <linux/kernel.h>
++#include <string.h>
++
++
++
++char *get_mmio_name(int reg_idx);
++char *get_gpu_command_string(u32 macro);
++int shadow_js_command_next_slot(u32 reg_idx);
++int shadow_as_command_slot(u32 reg_idx);
++bool shadow_is_js_next_reg(u32 reg_idx);
++bool shadow_is_as_shared_reg32(u32 reg_idx);
++bool shadow_is_as_shared_reg64(u32 reg_idx);
++bool shadow_should_stage_write32(u32 reg_idx);
++bool shadow_should_stage_write64(u32 reg_idx);
++bool shadow_should_barrier_notify_write32(u32 reg_idx);
++bool shadow_should_barrier_notify_write64(u32 reg_idx);
++bool shadow_should_trap_write32(u32 reg_idx);
++bool shadow_should_trap_write64(u32 reg_idx);
++int is_job_command_reg(u32 reg_idx);
++int is_mmu_command_reg(u32 reg_idx);
++int is_cfg_command_reg(u32 reg_idx);
++int is_pwron_command_reg(u32 reg_idx);
++int is_pwroff_command_reg(u32 reg_idx);
++int is_irq_clear_reg(u32 reg_idx);
++int is_irq_mask_reg(u32 reg_idx);
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_debugfs.c b/drivers/gpu/arm/midgard/shadow/shadow_debugfs.c
+new file mode 100644
+index 0000000..2dee533
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_debugfs.c
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
++
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++#include <mali_kbase.h>
++#include <shadow/shadow_debugfs.h>
++#include <shadow/shadow_metrics.h>
++#include <shadow/padex_core_mgr.h>
++#include <shadow/shadow_smc_call.h>
++
++static int kbase_padex_core_state_show(struct seq_file *sfile, void *data)
++{
++	u32 slot;
++
++	CSTD_UNUSED(data);
++	seq_printf(sfile, "hermes_core=%u online=%u max_contexts=%u\n",
++		   padex_core_hermes_id(),
++		   padex_core_is_online(padex_core_hermes_id()),
++		   padex_core_context_limit());
++	for (slot = 0U; slot < padex_core_context_limit(); slot++) {
++		struct padex_core_slot_state state;
++		int err = padex_core_get_slot_state(slot, &state);
++
++		if (err) {
++			seq_printf(sfile, "slot=%u query_error=%d\n", slot, err);
++			continue;
++		}
++		seq_printf(sfile,
++			   "slot=%u state=%llu handle=0x%llx tag=%llu core=%llu core_online=%u nsaid=%llu memory_base=0x%llx memory_size=0x%llx shadow_base=0x%llx shadow_size=0x%llx allocated_bytes=%llu extents=%llu\n",
++			   slot,
++			   (unsigned long long)state.state,
++			   (unsigned long long)state.handle,
++			   (unsigned long long)state.tag,
++			   (unsigned long long)state.core,
++			   state.core_online,
++			   (unsigned long long)state.nsaid,
++			   (unsigned long long)state.memory_base,
++			   (unsigned long long)state.memory_size,
++			   (unsigned long long)state.shadow_base,
++			   (unsigned long long)state.shadow_size,
++			   (unsigned long long)state.allocated_bytes,
++			   (unsigned long long)state.extent_count);
++	}
++
++	return 0;
++}
++
++static int kbase_padex_core_state_open(struct inode *in, struct file *file)
++{
++	return single_open(file, kbase_padex_core_state_show, in->i_private);
++}
++
++static const struct file_operations kbase_padex_core_state_fops = {
++	.owner = THIS_MODULE,
++	.open = kbase_padex_core_state_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int kbase_padex_sched_show(struct seq_file *sfile, void *data)
++{
++	struct kbase_device *kbdev = sfile->private;
++	u64 summary;
++	u64 ctx_id;
++	u64 atom_id;
++	u64 jc;
++	u64 addr_lock_tag;
++	u64 counters0;
++	u64 counters1;
++	u64 sig_counters0;
++	u64 sig_counters1;
++	u64 sig_counters2;
++	u32 pid;
++	u32 ticket;
++	u16 pending_count;
++	u8 flags;
++	u8 kill_reason;
++	struct shadow_metrics_snapshot metrics;
++
++	CSTD_UNUSED(data);
++
++	if (WARN_ON(!kbdev))
++		return -EINVAL;
++
++	summary = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_SUMMARY);
++	pid = (u32)shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_PID);
++	ctx_id = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_CTX_ID);
++	atom_id = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_ATOM_ID);
++	jc = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_JC);
++	addr_lock_tag =
++		shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_ADDR_LOCK_TAG);
++	counters0 = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_COUNTERS0);
++	counters1 = shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_COUNTERS1);
++	sig_counters0 =
++		shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS0);
++	sig_counters1 =
++		shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS1);
++	sig_counters2 =
++		shadow_smc_atom_query_state_timed(SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS2);
++	shadow_metrics_get_snapshot(&metrics);
++
++	ticket = SHADOW_ATOM_STATE_TICKET(summary);
++	pending_count = SHADOW_ATOM_STATE_PENDING_COUNT(summary);
++	flags = SHADOW_ATOM_STATE_FLAGS(summary);
++	kill_reason = SHADOW_ATOM_STATE_KILL_REASON(summary);
++
++	seq_printf(sfile, "active=%u\n",
++		   !!(flags & SHADOW_ATOM_STATE_FLAG_ACTIVE));
++	seq_printf(sfile, "pending_count=%u\n", pending_count);
++	seq_printf(sfile, "ticket=%u\n", ticket);
++	seq_printf(sfile, "kill_reason=%u\n", kill_reason);
++	seq_printf(sfile, "preempt_pending=%u\n",
++		   !!(flags & SHADOW_ATOM_STATE_FLAG_PREEMPT_PENDING));
++	seq_printf(sfile, "abort_pending=%u\n",
++		   !!(flags & SHADOW_ATOM_STATE_FLAG_ABORT_PENDING));
++	seq_printf(sfile, "active_pid=%u\n", pid);
++	seq_printf(sfile, "active_ctx=0x%llx\n", (unsigned long long)ctx_id);
++	seq_printf(sfile, "active_atom=0x%llx\n", (unsigned long long)atom_id);
++	seq_printf(sfile, "active_jc=0x%llx\n", (unsigned long long)jc);
++	seq_printf(sfile, "active_addr_lock_tag=0x%llx\n",
++		   (unsigned long long)addr_lock_tag);
++	seq_printf(sfile, "ticket_mismatch_count=%u\n", (u32)(counters0 & 0xffffffffULL));
++	seq_printf(sfile, "stale_active_clear_count=%u\n",
++		   (u32)((counters0 >> 32) & 0xffffffffULL));
++	seq_printf(sfile, "queue_full_count=%u\n", (u32)(counters1 & 0xffffffffULL));
++	seq_printf(sfile, "forgot_pid_count=%u\n",
++		   (u32)((counters1 >> 32) & 0xffffffffULL));
++	seq_printf(sfile, "sig_store_count=%u\n", (u32)(sig_counters0 & 0xffffffffULL));
++	seq_printf(sfile, "sig_admit_count=%u\n",
++		   (u32)((sig_counters0 >> 32) & 0xffffffffULL));
++	seq_printf(sfile, "sig_retry_count=%u\n", (u32)(sig_counters1 & 0xffffffffULL));
++	seq_printf(sfile, "sig_companion_count=%u\n",
++		   (u32)((sig_counters1 >> 32) & 0xffffffffULL));
++	seq_printf(sfile, "sig_deny_count=%u\n", (u32)(sig_counters2 & 0xffffffffULL));
++	seq_printf(sfile, "sig_max_depth=%u\n",
++		   (u32)((sig_counters2 >> 32) & 0xffffffffULL));
++	seq_printf(sfile, "metric_job_preempt_count=%llu\n",
++		   (unsigned long long)metrics.job_preempt_count);
++	seq_printf(sfile, "metric_sched_softstop_count=%llu\n",
++		   (unsigned long long)metrics.sched_softstop_count);
++	seq_printf(sfile, "metric_sched_hardstop_count=%llu\n",
++		   (unsigned long long)metrics.sched_hardstop_count);
++	seq_printf(sfile, "metric_softstop_complete_count=%llu\n",
++		   (unsigned long long)metrics.softstop_complete_count);
++	seq_printf(sfile, "metric_softstop_owner_release_count=%llu\n",
++		   (unsigned long long)metrics.softstop_owner_release_count);
++	seq_printf(sfile, "metric_softstop_resubmit_count=%llu\n",
++		   (unsigned long long)metrics.softstop_resubmit_count);
++	seq_printf(sfile, "metric_softstop_resubmit_granted_count=%llu\n",
++		   (unsigned long long)metrics.softstop_resubmit_granted_count);
++	seq_printf(sfile, "metric_softstop_resubmit_queued_count=%llu\n",
++		   (unsigned long long)metrics.softstop_resubmit_queued_count);
++
++	return 0;
++}
++
++static int kbase_padex_sched_open(struct inode *in, struct file *file)
++{
++	return single_open(file, kbase_padex_sched_show, in->i_private);
++}
++
++static const struct file_operations kbase_padex_sched_fops = {
++	.owner = THIS_MODULE,
++	.open = kbase_padex_sched_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++void kbase_padex_debugfs_init(struct kbase_device *kbdev)
++{
++	struct dentry *file;
++	const mode_t mode = 0444;
++
++	if (WARN_ON(!kbdev) || WARN_ON(IS_ERR_OR_NULL(kbdev->mali_debugfs_directory)))
++		return;
++
++	file = debugfs_create_file("padex_sched", mode, kbdev->mali_debugfs_directory, kbdev,
++				   &kbase_padex_sched_fops);
++	if (IS_ERR_OR_NULL(file))
++		dev_warn(kbdev->dev, "Unable to create padex_sched debugfs entry");
++
++	file = debugfs_create_file("padex_core_state", mode,
++				   kbdev->mali_debugfs_directory, kbdev,
++				   &kbase_padex_core_state_fops);
++	if (IS_ERR_OR_NULL(file))
++		dev_warn(kbdev->dev,
++			 "Unable to create padex_core_state debugfs entry");
++}
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_debugfs.h b/drivers/gpu/arm/midgard/shadow/shadow_debugfs.h
+new file mode 100644
+index 0000000..ba9edf1
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_debugfs.h
+@@ -0,0 +1,15 @@
++#ifndef _SHADOW_DEBUGFS_H_
++#define _SHADOW_DEBUGFS_H_
++
++struct kbase_device;
++
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++void kbase_padex_debugfs_init(struct kbase_device *kbdev);
++#else
++static inline void kbase_padex_debugfs_init(struct kbase_device *kbdev)
++{
++	(void)kbdev;
++}
++#endif
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.c b/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.c
+new file mode 100644
+index 0000000..cc6ea7f
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.c
+@@ -0,0 +1,150 @@
++#include "shadow_gpu_mmio.h"
++
++#include <linux/ktime.h>
++#include <linux/io.h>
++
++#include <mali_kbase.h>
++
++#include <shadow/shadow_metrics.h>
++#include <shadow/padex_core_mgr.h>
++#include <shadow/shadow_smc_call.h>
++
++gpu_mmio_t *gpu_mmio_region;
++
++static unsigned long mmio_bitmap[BITS_TO_LONGS(NUM_SHADOW_MMIO)];
++
++static DEFINE_MUTEX(pool_lock);
++
++unsigned long init_mmio_region(struct device *dev) {
++	(void)dev;
++	gpu_mmio_region = memremap(PADEX_CONTEXT_SHADOW_BASE,
++				   NUM_SHADOW_MMIO * SHADOW_MMIO_SIZE,
++				   MEMREMAP_WB);
++	if (!gpu_mmio_region) {
++		pr_err("PaDEx: failed to map static shadow MMIO pool\n");
++		return SHADOW_CMA_ALLOC_FAIL;
++	}
++	memset(gpu_mmio_region, 0, NUM_SHADOW_MMIO * SHADOW_MMIO_SIZE);
++
++	bitmap_zero(mmio_bitmap, NUM_SHADOW_MMIO);
++
++	return PADEX_CONTEXT_SHADOW_BASE;
++}
++
++void term_mmio_region(void)
++{
++	if (gpu_mmio_region)
++		memunmap(gpu_mmio_region);
++	gpu_mmio_region = NULL;
++}
++
++void free_mmio_region(int shadow_idx) {
++
++    if (shadow_idx < 0 || shadow_idx >= NUM_SHADOW_MMIO) {
++        printk(KERN_ERR "Invalid mmio_region pointer (shadow_idx: %d)\n", shadow_idx);
++        return;
++    }
++
++	mutex_lock(&pool_lock);
++	memset(gpu_mmio_region + shadow_idx, 0, SHADOW_MMIO_SIZE);
++	clear_bit(shadow_idx, mmio_bitmap);
++
++    mutex_unlock(&pool_lock);
++
++    return;
++}
++
++int kbase_shadow_mmio_init_kctx(struct kbase_context *kctx)
++{
++	int err;
++
++	if (!kctx || !kctx->kfile || kctx->shadow_mmio_active)
++		return 0;
++
++	kctx->padex_context_slot = 0xffU;
++	kctx->padex_core_id = 0xffU;
++	err = padex_core_context_init(kctx);
++	if (err)
++		return err;
++	if (!gpu_mmio_region || kctx->padex_context_slot >= NUM_SHADOW_MMIO) {
++		padex_core_context_term(kctx);
++		return -ENODEV;
++	}
++
++	mutex_lock(&pool_lock);
++	if (test_and_set_bit(kctx->padex_context_slot, mmio_bitmap)) {
++		mutex_unlock(&pool_lock);
++		padex_core_context_term(kctx);
++		return -EBUSY;
++	}
++	mutex_unlock(&pool_lock);
++
++	kctx->shadow_mmio = gpu_mmio_region + kctx->padex_context_slot;
++	kctx->shadow_phys_mmio = PADEX_CONTEXT_SHADOW_BASE +
++		((uintptr_t)kctx->padex_context_slot * SHADOW_MMIO_SIZE);
++	kctx->shadow_mmio_idx = kctx->padex_context_slot;
++	kctx->shadow_owner_tgid = PADEX_SHADOW_KEY_BASE +
++				  kctx->padex_context_slot;
++	kctx->shadow_owner_pid = 0;
++	kctx->shadow_mmio_active = true;
++	kctx->shadow_mmio_registered = false;
++
++	return 0;
++}
++
++int kbase_shadow_mmio_enable_kctx(struct kbase_context *kctx)
++{
++	u64 t0, t1, t2;
++
++	if (!kctx || !kctx->shadow_mmio_active)
++		return -EINVAL;
++
++	if (kctx->shadow_mmio_registered)
++		return 0;
++
++	if (!kctx->shadow_mmio || !kctx->padex_context_handle)
++		return -EINVAL;
++
++	t0 = ktime_get_ns();
++	if (padex_core_shadow_bind(kctx))
++		return -EIO;
++	t1 = ktime_get_ns();
++	shadow_mmio_add(kctx->shadow_owner_tgid, (uintptr_t)kctx->shadow_mmio);
++	t2 = ktime_get_ns();
++
++	kctx->shadow_mmio_registered = true;
++	shadow_metrics_record_shadow_bind(t2 - t0);
++	shadow_metrics_record_shadow_mmio_add(t2 - t1);
++
++	return 0;
++}
++
++void kbase_shadow_mmio_term_kctx(struct kbase_context *kctx)
++{
++	u64 t0, t1;
++
++	if (!kctx || !kctx->shadow_mmio_active)
++		return;
++
++	if (kctx->shadow_mmio_registered) {
++		t0 = ktime_get_ns();
++		if (padex_core_shadow_unbind(kctx))
++			pr_err("PaDEx: failed to unbind context %u shadow slot\n",
++			       kctx->id);
++		shadow_mmio_remove(kctx->shadow_owner_tgid);
++		t1 = ktime_get_ns();
++		shadow_metrics_record_shadow_unbind(t1 - t0);
++	}
++
++	if (kctx->shadow_mmio_idx >= 0)
++		free_mmio_region(kctx->shadow_mmio_idx);
++
++	kctx->shadow_mmio = NULL;
++	kctx->shadow_phys_mmio = 0;
++	kctx->shadow_mmio_idx = -1;
++	kctx->shadow_owner_tgid = 0;
++	kctx->shadow_owner_pid = 0;
++	kctx->shadow_mmio_active = false;
++	kctx->shadow_mmio_registered = false;
++	padex_core_context_term(kctx);
++}
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.h b/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.h
+new file mode 100644
+index 0000000..59e77ad
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_gpu_mmio.h
+@@ -0,0 +1,59 @@
++#ifndef _SHADOW_GPU_MMIO_H_
++#define _SHADOW_GPU_MMIO_H_
++
++
++#include <linux/types.h>
++#include <linux/bitmap.h>
++#include <linux/mutex.h>
++#include <linux/dma-map-ops.h>
++#include <asm/io.h>
++
++struct kbase_context;
++
++
++#define SHADOW_MMIO_ARRAY_BASE 0x40000000
++#define SHADOW_RESERVED_MEM_SIZE 0x400000
++#define SHADOW_MMIO_SIZE 0x4000
++#define NUM_SHADOW_MMIO 3
++
++#define SHADOW_INIT_MAGIC       0x12345678U
++#define SHADOW_SMC_INIT_OK      0xCAFEBABEU
++#define SHADOW_CMA_ALLOC_FAIL   0xDEADBEEFU
++#define SHADOW_IOCTL_OK         0x2333
++
++typedef enum
++{
++	COMMAND_GPU,
++	COMMAND_JS,
++	COMMAND_AS,
++	COMMAND_GPU_IRQ,
++	COMMAND_JS_IRQ,
++	COMMAND_AS_IRQ,
++	COMMAND_PWRON,
++	COMMAND_PWROFF,
++} command_types;
++
++typedef enum
++{
++	POWER_SHADER,
++	POWER_TILER,
++	POWER_L2,
++	POWER_STACK,
++} power_types;
++
++
++typedef struct {
++    uint8_t mmio_regs[SHADOW_MMIO_SIZE];
++} gpu_mmio_t;
++
++
++unsigned long init_mmio_region(struct device *dev);
++void term_mmio_region(void);
++void free_mmio_region(int shadow_idx);
++int kbase_shadow_mmio_init_kctx(struct kbase_context *kctx);
++int kbase_shadow_mmio_enable_kctx(struct kbase_context *kctx);
++void kbase_shadow_mmio_term_kctx(struct kbase_context *kctx);
++int shadow_mmio_add(pid_t pid, u64 reg_base);
++void shadow_mmio_remove(pid_t pid);
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_metrics.c b/drivers/gpu/arm/midgard/shadow/shadow_metrics.c
+new file mode 100644
+index 0000000..78f6e05
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_metrics.c
+@@ -0,0 +1,389 @@
++// SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
++
++#include <linux/ktime.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#include <shadow/shadow_metrics.h>
++#include <shadow/shadow_smc_call.h>
++
++static DEFINE_SPINLOCK(shadow_metrics_lock);
++static struct shadow_metrics_snapshot shadow_metrics;
++
++static u64 shadow_metrics_now_ns(void)
++{
++	return ktime_get_ns();
++}
++
++static void shadow_metrics_record_op(enum shadow_metric_op op, u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.op_count[op]++;
++	shadow_metrics.op_total_ns[op] += delta_ns;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++static void shadow_metrics_update_max(u64 *current_max, u64 value)
++{
++	if (value > *current_max)
++		*current_max = value;
++}
++
++static void shadow_metrics_record_duration(u64 *count, u64 *total_ns, u64 delta_ns)
++{
++	(*count)++;
++	(*total_ns) += delta_ns;
++}
++
++void shadow_metrics_reset(void)
++{
++	unsigned long flags;
++	u64 reset_count;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	reset_count = shadow_metrics.reset_count + 1;
++	memset(&shadow_metrics, 0, sizeof(shadow_metrics));
++	shadow_metrics.reset_count = reset_count;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_handshake(bool legacy, u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.handshake_count++;
++	shadow_metrics.handshake_total_ns += delta_ns;
++	if (legacy) {
++		shadow_metrics.legacy_handshake_count++;
++		shadow_metrics.legacy_handshake_total_ns += delta_ns;
++	}
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_kctx_create(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.kctx_create_count++;
++	shadow_metrics.kctx_create_total_ns += delta_ns;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_shadow_bind(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.shadow_bind_count++;
++	shadow_metrics.shadow_bind_total_ns += delta_ns;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_shadow_unbind(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.shadow_unbind_count++;
++	shadow_metrics.shadow_unbind_total_ns += delta_ns;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_smc_alloc_mmio_profiled(pid_t pid, pid_t ppid,
++				    uintptr_t phys_addr, uintptr_t virt_addr)
++{
++	u64 start_ns = shadow_metrics_now_ns();
++
++	shadow_smc_alloc_mmio(pid, ppid, phys_addr, virt_addr);
++	shadow_metrics_record_op(SHADOW_METRIC_ALLOC_MMIO,
++				 shadow_metrics_now_ns() - start_ns);
++
++}
++
++uintptr_t shadow_smc_get_mmio_profiled(pid_t pid)
++{
++	uintptr_t ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_get_mmio(pid);
++	shadow_metrics_record_op(SHADOW_METRIC_GET_MMIO,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++uintptr_t shadow_smc_alloc_sec_profiled(size_t size)
++{
++	uintptr_t ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_alloc_sec(size);
++	shadow_metrics_record_op(SHADOW_METRIC_ALLOC_SEC,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++void shadow_smc_del_sec_profiled(uintptr_t addr)
++{
++	u64 start_ns = shadow_metrics_now_ns();
++
++	shadow_smc_del_sec(addr);
++	shadow_metrics_record_op(SHADOW_METRIC_DEL_SEC,
++				 shadow_metrics_now_ns() - start_ns);
++}
++
++u64 shadow_smc_atom_submit_begin_profiled(pid_t pid, u64 ctx_id, u64 atom_id, u64 jc)
++{
++	u64 ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_atom_submit_begin(pid, ctx_id, atom_id, jc);
++	shadow_metrics_record_op(SHADOW_METRIC_ATOM_SUBMIT_BEGIN,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++u64 shadow_smc_atom_query_ready_profiled(pid_t pid, u64 ctx_id, u64 atom_id)
++{
++	u64 ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_atom_query_ready(pid, ctx_id, atom_id);
++	shadow_metrics_record_op(SHADOW_METRIC_ATOM_QUERY_READY,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++int shadow_smc_atom_finish_profiled(u32 ticket, u32 result)
++{
++	int ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_atom_finish(ticket, result);
++	shadow_metrics_record_op(SHADOW_METRIC_ATOM_FINISH,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++int shadow_smc_check_sig_profiled(pid_t pid, u64 job_token)
++{
++	int ret;
++	u64 start_ns = shadow_metrics_now_ns();
++
++	ret = shadow_smc_check_sig(pid, job_token);
++	shadow_metrics_record_op(SHADOW_METRIC_CHECK_SIG,
++				 shadow_metrics_now_ns() - start_ns);
++
++	return ret;
++}
++
++void shadow_smc_log_mmio_profiled(pid_t pid, int cmd_type, uint32_t cmd_val,
++				      int reg_idx)
++{
++	u64 start_ns = shadow_metrics_now_ns();
++
++	shadow_smc_log_mmio(pid, cmd_type, cmd_val, reg_idx);
++	shadow_metrics_record_op(SHADOW_METRIC_LOG_MMIO,
++				 shadow_metrics_now_ns() - start_ns);
++}
++
++void shadow_smc_log_as_full_profiled(pid_t pid, int as_idx, uint32_t cmd_val,
++					 u64 transtab, u64 memattr, u64 lockaddr,
++					 u64 transcfg)
++{
++	u64 start_ns = shadow_metrics_now_ns();
++
++	shadow_smc_log_as_full(pid, as_idx, cmd_val, transtab, memattr, lockaddr,
++			       transcfg);
++	shadow_metrics_record_op(SHADOW_METRIC_LOG_AS_FULL,
++				 shadow_metrics_now_ns() - start_ns);
++}
++
++void shadow_metrics_record_shadow_mmio_add(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.shadow_mmio_add_count++;
++	shadow_metrics.shadow_mmio_add_total_ns += delta_ns;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_secure_request(size_t pages)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.secure_request_count++;
++	shadow_metrics.secure_requested_pages += pages;
++	shadow_metrics_update_max(&shadow_metrics.secure_max_request_pages, pages);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_secure_extent(size_t pages)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.secure_extent_count++;
++	shadow_metrics.secure_extent_pages += pages;
++	shadow_metrics_update_max(&shadow_metrics.secure_max_extent_pages, pages);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_secure_free_extent(size_t pages)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.secure_free_extent_count++;
++	shadow_metrics.secure_free_extent_pages += pages;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_secure_failure(size_t pages)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.secure_failed_count++;
++	shadow_metrics.secure_failed_pages += pages;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_job_preempt(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.job_preempt_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_sched_softstop(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.sched_softstop_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_sched_hardstop(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.sched_hardstop_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_softstop_complete(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.softstop_complete_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_softstop_owner_release(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.softstop_owner_release_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_softstop_resubmit(bool granted)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.softstop_resubmit_count++;
++	if (granted)
++		shadow_metrics.softstop_resubmit_granted_count++;
++	else
++		shadow_metrics.softstop_resubmit_queued_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_as_lock(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics_record_duration(&shadow_metrics.as_lock_count,
++				       &shadow_metrics.as_lock_total_ns,
++				       delta_ns);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_cpu_vm_close(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics_record_duration(&shadow_metrics.cpu_vm_close_count,
++				       &shadow_metrics.cpu_vm_close_total_ns,
++				       delta_ns);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_mem_free_region(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics_record_duration(&shadow_metrics.mem_free_region_count,
++				       &shadow_metrics.mem_free_region_total_ns,
++				       delta_ns);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_secure_pool_free(u64 delta_ns)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics_record_duration(&shadow_metrics.secure_pool_free_count,
++				       &shadow_metrics.secure_pool_free_total_ns,
++				       delta_ns);
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_record_free_stage(enum shadow_free_stage stage, pid_t pid,
++				      u64 region, u64 pages, int result)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	shadow_metrics.free_stage = stage;
++	shadow_metrics.free_stage_pid = pid;
++	shadow_metrics.free_stage_region = region;
++	shadow_metrics.free_stage_pages = pages;
++	shadow_metrics.free_stage_result = result;
++	shadow_metrics.free_stage_count++;
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
++
++void shadow_metrics_get_snapshot(struct shadow_metrics_snapshot *snapshot)
++{
++	unsigned long flags;
++
++	if (!snapshot)
++		return;
++
++	spin_lock_irqsave(&shadow_metrics_lock, flags);
++	memcpy(snapshot, &shadow_metrics, sizeof(*snapshot));
++	spin_unlock_irqrestore(&shadow_metrics_lock, flags);
++}
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_metrics.h b/drivers/gpu/arm/midgard/shadow/shadow_metrics.h
+new file mode 100644
+index 0000000..746cccd
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_metrics.h
+@@ -0,0 +1,124 @@
++#ifndef _SHADOW_METRICS_H_
++#define _SHADOW_METRICS_H_
++
++#include <linux/types.h>
++
++enum shadow_metric_op {
++	SHADOW_METRIC_ALLOC_MMIO = 0,
++	SHADOW_METRIC_GET_MMIO,
++	SHADOW_METRIC_ALLOC_SEC,
++	SHADOW_METRIC_DEL_SEC,
++	SHADOW_METRIC_ATOM_SUBMIT_BEGIN,
++	SHADOW_METRIC_ATOM_QUERY_READY,
++	SHADOW_METRIC_ATOM_FINISH,
++	SHADOW_METRIC_CHECK_SIG,
++	SHADOW_METRIC_LOG_MMIO,
++	SHADOW_METRIC_LOG_AS_FULL,
++	SHADOW_METRIC_COUNT,
++};
++
++enum shadow_free_stage {
++	SHADOW_FREE_STAGE_NONE = 0,
++	SHADOW_FREE_STAGE_CPU_VM_CLOSE_ENTER,
++	SHADOW_FREE_STAGE_CPU_VM_CLOSE_LOCKED,
++	SHADOW_FREE_STAGE_CPU_VM_CLOSE_CALL_FREE_REGION,
++	SHADOW_FREE_STAGE_MEM_FREE_REGION_ENTER,
++	SHADOW_FREE_STAGE_MEM_FREE_REGION_GPU_MUNMAP_DONE,
++	SHADOW_FREE_STAGE_MEM_FREE_REGION_ALLOC_DONE,
++	SHADOW_FREE_STAGE_MEM_FREE_REGION_EXIT,
++	SHADOW_FREE_STAGE_SECURE_POOL_FREE_ENTER,
++	SHADOW_FREE_STAGE_SECURE_POOL_FREE_EXIT,
++	SHADOW_FREE_STAGE_CPU_VM_CLOSE_DONE,
++};
++
++struct shadow_metrics_snapshot {
++	u64 op_count[SHADOW_METRIC_COUNT];
++	u64 op_total_ns[SHADOW_METRIC_COUNT];
++	u64 job_preempt_count;
++	u64 sched_softstop_count;
++	u64 sched_hardstop_count;
++	u64 softstop_complete_count;
++	u64 softstop_owner_release_count;
++	u64 softstop_resubmit_count;
++	u64 softstop_resubmit_granted_count;
++	u64 softstop_resubmit_queued_count;
++	u64 as_lock_count;
++	u64 as_lock_total_ns;
++	u64 reset_count;
++	u64 handshake_count;
++	u64 handshake_total_ns;
++	u64 legacy_handshake_count;
++	u64 legacy_handshake_total_ns;
++	u64 kctx_create_count;
++	u64 kctx_create_total_ns;
++	u64 shadow_bind_count;
++	u64 shadow_bind_total_ns;
++	u64 shadow_unbind_count;
++	u64 shadow_unbind_total_ns;
++	u64 shadow_mmio_add_count;
++	u64 shadow_mmio_add_total_ns;
++	u64 secure_request_count;
++	u64 secure_requested_pages;
++	u64 secure_extent_count;
++	u64 secure_extent_pages;
++	u64 secure_free_extent_count;
++	u64 secure_free_extent_pages;
++	u64 secure_failed_count;
++	u64 secure_failed_pages;
++	u64 secure_max_request_pages;
++	u64 secure_max_extent_pages;
++	u64 cpu_vm_close_count;
++	u64 cpu_vm_close_total_ns;
++	u64 mem_free_region_count;
++	u64 mem_free_region_total_ns;
++	u64 secure_pool_free_count;
++	u64 secure_pool_free_total_ns;
++	u64 free_stage_count;
++	u64 free_stage_region;
++	u64 free_stage_pages;
++	u32 free_stage;
++	u32 free_stage_pid;
++	int free_stage_result;
++};
++
++void shadow_smc_alloc_mmio_profiled(pid_t pid, pid_t ppid,
++				    uintptr_t phys_addr, uintptr_t virt_addr);
++uintptr_t shadow_smc_get_mmio_profiled(pid_t pid);
++uintptr_t shadow_smc_alloc_sec_profiled(size_t size);
++void shadow_smc_del_sec_profiled(uintptr_t addr);
++u64 shadow_smc_atom_submit_begin_profiled(pid_t pid, u64 ctx_id, u64 atom_id,
++					  u64 jc);
++u64 shadow_smc_atom_query_ready_profiled(pid_t pid, u64 ctx_id, u64 atom_id);
++int shadow_smc_atom_finish_profiled(u32 ticket, u32 result);
++int shadow_smc_check_sig_profiled(pid_t pid, u64 job_token);
++void shadow_smc_log_mmio_profiled(pid_t pid, int cmd_type, uint32_t cmd_val,
++				      int reg_idx);
++void shadow_smc_log_as_full_profiled(pid_t pid, int as_idx, uint32_t cmd_val,
++					 u64 transtab, u64 memattr, u64 lockaddr,
++					 u64 transcfg);
++
++void shadow_metrics_reset(void);
++void shadow_metrics_record_handshake(bool legacy, u64 delta_ns);
++void shadow_metrics_record_kctx_create(u64 delta_ns);
++void shadow_metrics_record_shadow_bind(u64 delta_ns);
++void shadow_metrics_record_shadow_unbind(u64 delta_ns);
++void shadow_metrics_record_shadow_mmio_add(u64 delta_ns);
++void shadow_metrics_record_secure_request(size_t pages);
++void shadow_metrics_record_secure_extent(size_t pages);
++void shadow_metrics_record_secure_free_extent(size_t pages);
++void shadow_metrics_record_secure_failure(size_t pages);
++void shadow_metrics_record_job_preempt(void);
++void shadow_metrics_record_sched_softstop(void);
++void shadow_metrics_record_sched_hardstop(void);
++void shadow_metrics_record_softstop_complete(void);
++void shadow_metrics_record_softstop_owner_release(void);
++void shadow_metrics_record_softstop_resubmit(bool granted);
++void shadow_metrics_record_as_lock(u64 delta_ns);
++void shadow_metrics_record_cpu_vm_close(u64 delta_ns);
++void shadow_metrics_record_mem_free_region(u64 delta_ns);
++void shadow_metrics_record_secure_pool_free(u64 delta_ns);
++void shadow_metrics_record_free_stage(enum shadow_free_stage stage, pid_t pid,
++				      u64 region, u64 pages, int result);
++void shadow_metrics_get_snapshot(struct shadow_metrics_snapshot *snapshot);
++
++#endif
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_smc_call.S b/drivers/gpu/arm/midgard/shadow/shadow_smc_call.S
+new file mode 100644
+index 0000000..382ae95
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_smc_call.S
+@@ -0,0 +1,236 @@
++#include "shadow_smc_call.h"
++#include "asm_util.S"
++
++FUNC shadow_smc_init , :
++    mov x1, x0
++	ldr	w0, =SHADOW_SVC_INIT
++	smc	#0
++	ret
++END_FUNC shadow_smc_init
++
++FUNC shadow_smc_alloc_sec , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ALLOC_SEC
++	smc	#0
++	ret
++END_FUNC shadow_smc_alloc_sec
++
++FUNC shadow_smc_alloc_mmio , :
++	mov x4, x3
++	mov x3, x2
++	mov x2, x1
++    mov x1, x0
++	ldr	w0, =SHADOW_SVC_ALLOC_MMIO
++	smc	#0
++	ret
++END_FUNC shadow_smc_alloc_mmio
++
++FUNC shadow_smc_enable_irq , :
++    mov x1, x0
++	ldr	w0, =SHADOW_SVC_ENABLE_IRQ
++	smc	#0
++	ret
++END_FUNC shadow_smc_enable_irq
++
++FUNC shadow_smc_get_mmio , :
++	mov x1, x0
++	ldr	w0, =SHADOW_SVC_GET_MMIO
++	smc	#0
++	ret
++END_FUNC shadow_smc_get_mmio
++
++FUNC shadow_smc_log_mmio , :
++	mov x4, x3
++	mov x3, x2
++	mov x2, x1
++	mov x1, x0
++	ldr	w0, =SHADOW_SVC_LOG_MMIO
++	smc	#0
++	ret
++END_FUNC shadow_smc_log_mmio
++
++FUNC shadow_smc_log_as_full , :
++	mov	x7, x6
++	mov	x6, x5
++	mov	x5, x4
++	mov	x4, x3
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_LOG_AS_FULL
++	smc	#0
++	ret
++END_FUNC shadow_smc_log_as_full
++
++FUNC shadow_smc_disable_irq , :
++	mov x1, x0
++	ldr	w0, =SHADOW_SVC_DISABLE_IRQ
++	smc	#0
++	ret
++END_FUNC shadow_smc_disable_irq
++
++FUNC shadow_smc_del_mmio , :
++	mov x1, x0
++	ldr	w0, =SHADOW_SVC_DEL_MMIO
++	smc	#0
++	ret
++END_FUNC shadow_smc_del_mmio
++
++FUNC shadow_smc_del_sec , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_DEL_SEC
++	smc	#0
++	ret
++END_FUNC shadow_smc_del_sec
++
++FUNC shadow_smc_exit , :
++	ldr	w0, =SHADOW_SVC_EXIT
++	smc	#0
++	ret
++END_FUNC shadow_smc_exit
++
++FUNC shadow_smc_check_sig , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CHECK_SIG
++	smc	#0
++	ret
++END_FUNC shadow_smc_check_sig
++
++FUNC shadow_smc_atom_submit_begin , :
++	mov	x4, x3
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_SUBMIT_BEGIN
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_submit_begin
++
++FUNC shadow_smc_atom_finish , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_FINISH
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_finish
++
++FUNC shadow_smc_atom_abort , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_ABORT
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_abort
++
++FUNC shadow_smc_atom_kill_begin , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_KILL_BEGIN
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_kill_begin
++
++FUNC shadow_smc_atom_query_ready , :
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_QUERY_READY
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_query_ready
++
++FUNC shadow_smc_atom_cancel_pending , :
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_CANCEL_PENDING
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_cancel_pending
++
++FUNC shadow_smc_atom_query_state , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_ATOM_QUERY_STATE
++	smc	#0
++	ret
++END_FUNC shadow_smc_atom_query_state
++
++FUNC shadow_smc_sec_stats_query , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_SEC_STATS_QUERY
++	smc	#0
++	ret
++END_FUNC shadow_smc_sec_stats_query
++
++FUNC shadow_smc_sec_stats_reset , :
++	ldr	w0, =SHADOW_SVC_SEC_STATS_RESET
++	smc	#0
++	ret
++END_FUNC shadow_smc_sec_stats_reset
++
++FUNC shadow_smc_dma_validate , :
++	mov	x5, x4
++	mov	x4, x3
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_DMA_VALIDATE
++	smc	#0
++	ret
++END_FUNC shadow_smc_dma_validate
++
++FUNC shadow_smc_ctx_alloc , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_ALLOC
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_alloc
++
++FUNC shadow_smc_ctx_release , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_RELEASE
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_release
++
++FUNC shadow_smc_ctx_mem_alloc , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_MEM_ALLOC
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_mem_alloc
++
++FUNC shadow_smc_ctx_mem_free , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_MEM_FREE
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_mem_free
++
++FUNC shadow_smc_ctx_query , :
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_QUERY
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_query
++
++FUNC shadow_smc_ctx_shadow_bind , :
++	mov	x4, x3
++	mov	x3, x2
++	mov	x2, x1
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_SHADOW_BIND
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_shadow_bind
++
++FUNC shadow_smc_ctx_shadow_unbind , :
++	mov	x1, x0
++	ldr	w0, =SHADOW_SVC_CTX_SHADOW_UNBIND
++	smc	#0
++	ret
++END_FUNC shadow_smc_ctx_shadow_unbind
+diff --git a/drivers/gpu/arm/midgard/shadow/shadow_smc_call.h b/drivers/gpu/arm/midgard/shadow/shadow_smc_call.h
+new file mode 100644
+index 0000000..c60e519
+--- /dev/null
++++ b/drivers/gpu/arm/midgard/shadow/shadow_smc_call.h
+@@ -0,0 +1,331 @@
++#ifndef _SHADOW_SMC_CALL_H_
++#define _SHADOW_SMC_CALL_H_
++
++
++#include <linux/types.h>
++
++
++#define SHADOW_SVC_INIT 0xC8000001
++#define SHADOW_SVC_ALLOC_SEC 0xC8000002
++#define SHADOW_SVC_ALLOC_MMIO 0xC8000003
++#define SHADOW_SVC_ENABLE_IRQ 0xC8000004
++#define SHADOW_SVC_GET_MMIO 0xC8000005
++#define SHADOW_SVC_LOG_MMIO 0xC8000006
++#define SHADOW_SVC_LOG_AS_FULL 0xC8000018
++#define SHADOW_SVC_DISABLE_IRQ 0xC8000007
++#define SHADOW_SVC_DEL_MMIO 0xC8000008
++#define SHADOW_SVC_DEL_SEC 0xC8000009
++#define SHADOW_SVC_EXIT 0xC800000A
++#define SHADOW_SVC_STORE_SIG 0xC800000B
++#define SHADOW_SVC_CHECK_SIG 0xC800000C
++#define SHADOW_SVC_ATOM_SUBMIT_BEGIN 0xC800000F
++#define SHADOW_SVC_ATOM_FINISH 0xC8000010
++#define SHADOW_SVC_ATOM_ABORT 0xC8000011
++#define SHADOW_SVC_ATOM_KILL_BEGIN 0xC8000012
++#define SHADOW_SVC_ATOM_QUERY_READY 0xC8000013
++#define SHADOW_SVC_ATOM_CANCEL_PENDING 0xC8000014
++#define SHADOW_SVC_ATOM_QUERY_STATE 0xC8000015
++#define SHADOW_SVC_SEC_STATS_QUERY 0xC8000016
++#define SHADOW_SVC_SEC_STATS_RESET 0xC8000017
++#define SHADOW_SVC_DMA_VALIDATE 0xC8000019
++#define SHADOW_SVC_CTX_ALLOC 0xC800001F
++#define SHADOW_SVC_CTX_RELEASE 0xC8000020
++#define SHADOW_SVC_CTX_MEM_ALLOC 0xC8000021
++#define SHADOW_SVC_CTX_MEM_FREE 0xC8000022
++#define SHADOW_SVC_CTX_QUERY 0xC8000023
++#define SHADOW_SVC_CTX_SHADOW_BIND 0xC8000024
++#define SHADOW_SVC_CTX_SHADOW_UNBIND 0xC8000025
++#define SHADOW_SVC_CTX_MEM_ALLOC_TAG 0xC8000026
++#define SHADOW_SVC_CTX_MEM_FREE_TAG 0xC8000027
++
++#define PADEX_CONTEXT_MEMORY_BASE 0x41000000ULL
++#define PADEX_CONTEXT_MEMORY_SIZE 0x10000000ULL
++#define PADEX_CONTEXT_SHADOW_BASE 0x40000000ULL
++#define PADEX_CONTEXT_SHADOW_SIZE 0x4000ULL
++#define PADEX_SHADOW_KEY_BASE 0x40000000U
++
++#define PADEX_CONTEXT_QUERY_STATE 0U
++#define PADEX_CONTEXT_QUERY_HANDLE 1U
++#define PADEX_CONTEXT_QUERY_TAG 2U
++#define PADEX_CONTEXT_QUERY_CORE 3U
++#define PADEX_CONTEXT_QUERY_NSAID 4U
++#define PADEX_CONTEXT_QUERY_MEMORY_BASE 5U
++#define PADEX_CONTEXT_QUERY_MEMORY_SIZE 6U
++#define PADEX_CONTEXT_QUERY_SHADOW_BASE 7U
++#define PADEX_CONTEXT_QUERY_SHADOW_SIZE 8U
++#define PADEX_CONTEXT_QUERY_ALLOCATED_BYTES 9U
++#define PADEX_CONTEXT_QUERY_EXTENT_COUNT 10U
++
++#define SHADOW_ATOM_SUBMIT_GRANTED 0U
++#define SHADOW_ATOM_SUBMIT_QUEUED  1U
++#define SHADOW_ATOM_SUBMIT_DENIED  2U
++
++#define SHADOW_ATOM_KILL_SOFT_STOP      1U
++#define SHADOW_ATOM_KILL_HARD_STOP      2U
++#define SHADOW_ATOM_KILL_RESET          3U
++#define SHADOW_ATOM_ABORT_SIGNATURE     4U
++#define SHADOW_ATOM_ABORT_SOFT_STOP     5U
++
++#define SHADOW_ATOM_QUERY_STATE_SUMMARY       0U
++#define SHADOW_ATOM_QUERY_STATE_PID           1U
++#define SHADOW_ATOM_QUERY_STATE_CTX_ID        2U
++#define SHADOW_ATOM_QUERY_STATE_ATOM_ID       3U
++#define SHADOW_ATOM_QUERY_STATE_JC            4U
++#define SHADOW_ATOM_QUERY_STATE_ADDR_LOCK_TAG 5U
++#define SHADOW_ATOM_QUERY_STATE_COUNTERS0     6U
++#define SHADOW_ATOM_QUERY_STATE_COUNTERS1     7U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS0 8U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS1 9U
++#define SHADOW_ATOM_QUERY_STATE_SIG_COUNTERS2 10U
++
++#define SHADOW_ATOM_STATE_FLAG_ACTIVE          (1U << 0)
++#define SHADOW_ATOM_STATE_FLAG_PREEMPT_PENDING (1U << 1)
++#define SHADOW_ATOM_STATE_FLAG_ABORT_PENDING   (1U << 2)
++
++#define SHADOW_SEC_STATS_ALLOC_COUNT       0U
++#define SHADOW_SEC_STATS_FREE_COUNT        1U
++#define SHADOW_SEC_STATS_TOTAL_ALLOC_BYTES 2U
++#define SHADOW_SEC_STATS_TOTAL_FREE_BYTES  3U
++#define SHADOW_SEC_STATS_CURRENT_BYTES     4U
++#define SHADOW_SEC_STATS_PEAK_BYTES        5U
++
++#define SHADOW_ATOM_SUBMIT_STATUS(ret) ((u32)((ret) & 0xffffffffULL))
++#define SHADOW_ATOM_SUBMIT_TICKET(ret) ((u32)(((ret) >> 32) & 0xffffffffULL))
++#define SHADOW_ATOM_STATE_PENDING_COUNT(ret) ((u16)((ret) & 0xffffULL))
++#define SHADOW_ATOM_STATE_FLAGS(ret) ((u8)(((ret) >> 16) & 0xffULL))
++#define SHADOW_ATOM_STATE_KILL_REASON(ret) ((u8)(((ret) >> 24) & 0xffULL))
++#define SHADOW_ATOM_STATE_TICKET(ret) ((u32)(((ret) >> 32) & 0xffffffffULL))
++
++#ifndef __ASSEMBLER__
++
++#include <shadow/shadow_metrics.h>
++
++#ifdef CONFIG_ARM64
++#define read_cntfrq()                                            \
++	({                                                       \
++		u64 freq;                                        \
++		asm volatile("mrs %0, cntfrq_el0" : "=r"(freq)); \
++		freq;                                            \
++	})
++
++#define read_cntvct()                                           \
++	({                                                      \
++		u64 val;                                        \
++		asm volatile("mrs %0, cntvct_el0" : "=r"(val)); \
++		val;                                            \
++	})
++#else
++#define read_cntfrq()                                                    \
++	({                                                               \
++		u32 freq;                                                \
++		asm volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(freq)); \
++		(u64) freq;                                              \
++	})
++
++#define read_cntvct()                                     \
++	({                                                \
++		u32 cvall, cvalh;                         \
++		asm volatile("mrrc p15, 1, %0, %1, c14"   \
++			     : "=r"(cvall), "=r"(cvalh)); \
++		((u64)cvalh << 32) | cvall;               \
++	})
++#endif
++
++#define SHADOW_SMC_TIMING_ENABLED 0
++
++#if SHADOW_SMC_TIMING_ENABLED
++
++#define SHADOW_SMC_TIMED_CALL(func_name, call, ...)                            \
++	({                                                                     \
++		typeof(call) result;                                           \
++		u64 start_cycles, end_cycles, delta_cycles;                    \
++		u64 freq_hz, time_ns;                                          \
++                                                                               \
++		freq_hz = read_cntfrq();                                       \
++		if (freq_hz == 0)                                              \
++			freq_hz = 19200000;                                    \
++                                                                               \
++		start_cycles = read_cntvct();                                  \
++		result = call;                                                 \
++		end_cycles = read_cntvct();                                    \
++                                                                               \
++		delta_cycles = end_cycles - start_cycles;                      \
++		time_ns = (delta_cycles * 1000000000ULL) / freq_hz;            \
++                                                                               \
++		pr_err("shadow_smc_%s: %llu ns (%llu cycles)\n", #func_name, \
++			 time_ns, delta_cycles);                               \
++                                                                               \
++		result;                                                        \
++	})
++
++#define SHADOW_SMC_TIMED_VOID_CALL(func_name, call, ...)                       \
++	do {                                                                   \
++		u64 start_cycles, end_cycles, delta_cycles;                    \
++		u64 freq_hz, time_ns;                                          \
++                                                                               \
++		freq_hz = read_cntfrq();                                       \
++		if (freq_hz == 0)                                              \
++			freq_hz = 19200000;                                    \
++                                                                               \
++		start_cycles = read_cntvct();                                  \
++		call;                                                          \
++		end_cycles = read_cntvct();                                    \
++                                                                               \
++		delta_cycles = end_cycles - start_cycles;                      \
++		time_ns = (delta_cycles * 1000000000ULL) / freq_hz;            \
++                                                                               \
++		pr_err("shadow_smc_%s: %llu ns (%llu cycles)\n", #func_name, \
++			 time_ns, delta_cycles);                               \
++	} while (0)
++
++#define shadow_smc_init_timed(cma_addr) \
++	SHADOW_SMC_TIMED_CALL(init, shadow_smc_init(cma_addr))
++
++#define shadow_smc_alloc_sec_timed(size) shadow_smc_alloc_sec_profiled(size)
++
++#define shadow_smc_alloc_mmio_timed(pid, ppid, phys_addr, virt_addr) \
++	shadow_smc_alloc_mmio_profiled(pid, ppid, phys_addr, virt_addr)
++
++#define shadow_smc_enable_irq_timed(pid) \
++	SHADOW_SMC_TIMED_VOID_CALL(enable_irq, shadow_smc_enable_irq(pid))
++
++#define shadow_smc_get_mmio_timed(pid) shadow_smc_get_mmio_profiled(pid)
++
++#define shadow_smc_log_mmio_timed(pid, cmd_type, cmd_val, reg_idx)             \
++	SHADOW_SMC_TIMED_VOID_CALL(log_mmio,                                   \
++				   shadow_smc_log_mmio_profiled(pid, cmd_type, \
++								cmd_val, reg_idx))
++
++#define shadow_smc_log_as_full_timed(pid, as_idx, cmd_val, transtab, memattr, \
++				     lockaddr, transcfg)                       \
++	SHADOW_SMC_TIMED_VOID_CALL(log_as_full,                               \
++				   shadow_smc_log_as_full_profiled(            \
++					   pid, as_idx, cmd_val, transtab,        \
++					   memattr, lockaddr, transcfg))
++
++#define shadow_smc_disable_irq_timed(pid) \
++	SHADOW_SMC_TIMED_VOID_CALL(disable_irq, shadow_smc_disable_irq(pid))
++
++#define shadow_smc_del_mmio_timed(pid) \
++	SHADOW_SMC_TIMED_CALL(del_mmio, shadow_smc_del_mmio(pid))
++
++#define shadow_smc_del_sec_timed(addr) shadow_smc_del_sec_profiled(addr)
++
++#define shadow_smc_exit_timed() \
++	SHADOW_SMC_TIMED_VOID_CALL(exit, shadow_smc_exit())
++
++#define shadow_smc_check_sig_timed(pid, job_token) \
++	SHADOW_SMC_TIMED_CALL(check_sig, shadow_smc_check_sig_profiled(pid, job_token))
++
++#define shadow_smc_atom_submit_begin_timed(pid, ctx_id, atom_id, jc) \
++	shadow_smc_atom_submit_begin_profiled(pid, ctx_id, atom_id, jc)
++
++#define shadow_smc_atom_finish_timed(ticket, result) \
++	shadow_smc_atom_finish_profiled(ticket, result)
++
++#define shadow_smc_atom_abort_timed(ticket, reason) \
++	SHADOW_SMC_TIMED_CALL(atom_abort, shadow_smc_atom_abort(ticket, reason))
++
++#define shadow_smc_atom_kill_begin_timed(ticket, reason) \
++	SHADOW_SMC_TIMED_CALL(atom_kill_begin, \
++			      shadow_smc_atom_kill_begin(ticket, reason))
++
++#define shadow_smc_atom_query_ready_timed(pid, ctx_id, atom_id) \
++	SHADOW_SMC_TIMED_CALL(atom_query_ready, \
++			      shadow_smc_atom_query_ready_profiled(pid, ctx_id, atom_id))
++
++#define shadow_smc_atom_cancel_pending_timed(pid, ctx_id, atom_id) \
++	SHADOW_SMC_TIMED_CALL(atom_cancel_pending, \
++			      shadow_smc_atom_cancel_pending(pid, ctx_id, atom_id))
++
++#define shadow_smc_atom_query_state_timed(field) \
++	SHADOW_SMC_TIMED_CALL(atom_query_state, \
++			      shadow_smc_atom_query_state(field))
++
++#define shadow_smc_sec_stats_query_timed(field) \
++	SHADOW_SMC_TIMED_CALL(sec_stats_query, \
++			      shadow_smc_sec_stats_query(field))
++
++#define shadow_smc_sec_stats_reset_timed() \
++	SHADOW_SMC_TIMED_VOID_CALL(sec_stats_reset, shadow_smc_sec_stats_reset())
++
++#else
++
++#define shadow_smc_init_timed(cma_addr) shadow_smc_init(cma_addr)
++#define shadow_smc_alloc_sec_timed(size) shadow_smc_alloc_sec_profiled(size)
++#define shadow_smc_alloc_mmio_timed(pid, ppid, phys_addr, virt_addr) \
++	shadow_smc_alloc_mmio_profiled(pid, ppid, phys_addr, virt_addr)
++#define shadow_smc_enable_irq_timed(pid) shadow_smc_enable_irq(pid)
++#define shadow_smc_get_mmio_timed(pid) shadow_smc_get_mmio_profiled(pid)
++#define shadow_smc_log_mmio_timed(pid, cmd_type, cmd_val, reg_idx) \
++	shadow_smc_log_mmio_profiled(pid, cmd_type, cmd_val, reg_idx)
++#define shadow_smc_log_as_full_timed(pid, as_idx, cmd_val, transtab, memattr, \
++				     lockaddr, transcfg)                       \
++	shadow_smc_log_as_full_profiled(pid, as_idx, cmd_val, transtab,      \
++					memattr, lockaddr, transcfg)
++#define shadow_smc_disable_irq_timed(pid) shadow_smc_disable_irq(pid)
++#define shadow_smc_del_mmio_timed(pid) shadow_smc_del_mmio(pid)
++#define shadow_smc_del_sec_timed(addr) shadow_smc_del_sec_profiled(addr)
++#define shadow_smc_exit_timed() shadow_smc_exit()
++#define shadow_smc_check_sig_timed(pid, job_token) \
++	shadow_smc_check_sig_profiled(pid, job_token)
++#define shadow_smc_atom_submit_begin_timed(pid, ctx_id, atom_id, jc) \
++	shadow_smc_atom_submit_begin_profiled(pid, ctx_id, atom_id, jc)
++#define shadow_smc_atom_finish_timed(ticket, result) \
++	shadow_smc_atom_finish_profiled(ticket, result)
++#define shadow_smc_atom_abort_timed(ticket, reason) \
++	shadow_smc_atom_abort(ticket, reason)
++#define shadow_smc_atom_kill_begin_timed(ticket, reason) \
++	shadow_smc_atom_kill_begin(ticket, reason)
++#define shadow_smc_atom_query_ready_timed(pid, ctx_id, atom_id) \
++	shadow_smc_atom_query_ready_profiled(pid, ctx_id, atom_id)
++#define shadow_smc_atom_cancel_pending_timed(pid, ctx_id, atom_id) \
++	shadow_smc_atom_cancel_pending(pid, ctx_id, atom_id)
++#define shadow_smc_atom_query_state_timed(field) \
++	shadow_smc_atom_query_state(field)
++#define shadow_smc_sec_stats_query_timed(field) \
++	shadow_smc_sec_stats_query(field)
++#define shadow_smc_sec_stats_reset_timed() shadow_smc_sec_stats_reset()
++
++#endif
++
++
++uint32_t shadow_smc_init(unsigned long cma_addr);
++uintptr_t shadow_smc_alloc_sec(size_t size);
++void shadow_smc_alloc_mmio(pid_t pid, pid_t ppid, uintptr_t phys_addr,
++			   uintptr_t virt_addr);
++void shadow_smc_enable_irq(pid_t pid);
++uintptr_t shadow_smc_get_mmio(pid_t pid);
++void shadow_smc_log_mmio(pid_t pid, int cmd_type, uint32_t cmd_val,
++			 int reg_idx);
++void shadow_smc_log_as_full(pid_t pid, int as_idx, uint32_t cmd_val,
++			    u64 transtab, u64 memattr, u64 lockaddr,
++			    u64 transcfg);
++void shadow_smc_disable_irq(pid_t pid);
++int shadow_smc_del_mmio(pid_t pid);
++void shadow_smc_del_sec(uintptr_t addr);
++void shadow_smc_exit(void);
++int shadow_smc_check_sig(pid_t pid, u64 jc);
++u64 shadow_smc_atom_submit_begin(pid_t pid, u64 ctx_id, u64 atom_id, u64 jc);
++int shadow_smc_atom_finish(u32 ticket, u32 result);
++int shadow_smc_atom_abort(u32 ticket, u32 reason);
++int shadow_smc_atom_kill_begin(u32 ticket, u32 reason);
++u64 shadow_smc_atom_query_ready(pid_t pid, u64 ctx_id, u64 atom_id);
++int shadow_smc_atom_cancel_pending(pid_t pid, u64 ctx_id, u64 atom_id);
++u64 shadow_smc_atom_query_state(u32 field);
++u64 shadow_smc_sec_stats_query(u32 field);
++void shadow_smc_sec_stats_reset(void);
++int shadow_smc_dma_validate(u32 controller, u32 channel, u64 source,
++			    u64 destination, size_t length);
++long shadow_smc_ctx_alloc(u32 context_tag);
++int shadow_smc_ctx_release(u64 handle);
++uintptr_t shadow_smc_ctx_mem_alloc(u64 handle, size_t size);
++int shadow_smc_ctx_mem_free(u64 handle, uintptr_t address);
++u64 shadow_smc_ctx_query(u32 slot, u32 field);
++int shadow_smc_ctx_shadow_bind(u64 handle, pid_t pid, pid_t ppid,
++			       uintptr_t virt_addr);
++int shadow_smc_ctx_shadow_unbind(u64 handle);
++
++#endif
++
++#endif

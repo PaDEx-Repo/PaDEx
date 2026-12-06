@@ -1,0 +1,4 @@
+0001-bl31-add-PaDEx-shadow-MMIO-manager-and-atom-schedule.patch
+0002-bl31-add-PaDEx-TZASC-and-MCU-protection-model.patch
+0003-services-add-PaDEx-EL2-shim-and-shadow-SMC-interface.patch
+0004-hikey960-integrate-PaDEx-secure-monitor-and-platform.patch

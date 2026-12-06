@@ -1,0 +1,48 @@
+From 6fd1ed4ee95c875701e79f8aa016a216dda98ba5 Mon Sep 17 00:00:00 2001
+From: PaDEx <padex@example.com>
+Date: Tue, 24 Nov 2026 12:06:43 +0800
+Subject: [PATCH 3/5] arm64: dts: describe PaDEx GPU carveout on HiKey960
+
+---
+ arch/arm64/boot/dts/hisilicon/hi3660-gpu.dtsi  |  4 +++-
+ .../boot/dts/hisilicon/hi3660-hikey960.dts     | 18 ++++++++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/hisilicon/hi3660-gpu.dtsi b/arch/arm64/boot/dts/hisilicon/hi3660-gpu.dtsi
+index 7c21296..8e7c441 100644
+--- a/arch/arm64/boot/dts/hisilicon/hi3660-gpu.dtsi
++++ b/arch/arm64/boot/dts/hisilicon/hi3660-gpu.dtsi
+@@ -1,9 +1,9 @@
+ /{
+ 	gpu: mali@E82C0000 {
+-		compatible = "arm,malit6xx", "arm,mali-midgard";
++		compatible = "arm,mali-midgard";
+ 		#cooling-cells = <3>; /* min followed by max */
+ 		gpu_outstanding = <0x0>;
+ 		reg = <0x0 0xE82C0000 0x0 0x4000>;
+ 		interrupts = <0 258 4 0 259 4 0 260 4>;
+ 		interrupt-names = "JOB", "MMU", "GPU";
+ 		operating-points = <
+diff --git a/arch/arm64/boot/dts/hisilicon/hi3660-hikey960.dts b/arch/arm64/boot/dts/hisilicon/hi3660-hikey960.dts
+index e830610..3cfabaa 100644
+--- a/arch/arm64/boot/dts/hisilicon/hi3660-hikey960.dts
++++ b/arch/arm64/boot/dts/hisilicon/hi3660-hikey960.dts
+@@ -54,6 +54,18 @@
+ 			console-size	= <0x00020000>;
+ 			ftrace-size	= <0x00020000>;
+ 		};
++
++		shadowmmio@40000000 {
++			compatible = "mali-shadow-mmio-pool";
++			reg = <0x0 0x40000000 0x0 0x00400000>;
++			reusable;
++		};
++
++		securemem@41000000 {
++			compatible = "mali-secure-mem-pool";
++			reg = <0x0 0x41000000 0x0 0x40000000>;
++			no-map;
++		};
+ 	};
+ 
+ 	reboot-mode-syscon@32100000 {

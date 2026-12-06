@@ -1,0 +1,6 @@
+mali_user_poc
+build/
+*.o
+*.d
+*.log
+*.dump
